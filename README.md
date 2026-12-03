@@ -28,6 +28,8 @@ on a T4 GPU, and it learns three things from one text format:
 
 > 📘 [DETAILS.md](DETAILS.md) explains the notebook and code step by step: the dataset, the model, training, generation and a glossary.
 
+> 🤗 The trained model is on Hugging Face: [laurelthejas/c-caption-transformer](https://huggingface.co/laurelthejas/c-caption-transformer), in safetensors format.
+
 ## 📁 Files
 
 | File | What it is |
@@ -89,8 +91,14 @@ C code, or answer a question, with sample inputs including the six test captions
    .venv\Scripts\activate          (macOS or Linux: source .venv/bin/activate)
    pip install -r requirements.txt
    ```
-2. 💾 Download `best.pt` from `MyDrive/c_caption_transformer/c_captions_v3/` in Google Drive, and save it in the repo
-   as `weights/best.pt`. The `weights/` folder is ignored by git.
+2. 💾 Download the trained model from [Hugging Face](https://huggingface.co/laurelthejas/c-caption-transformer) into
+   the `weights/` folder, which is ignored by git:
+   ```
+   pip install huggingface_hub
+   hf download laurelthejas/c-caption-transformer c_caption_transformer.safetensors config.json --local-dir weights
+   ```
+   A checkpoint you train yourself also works: save `best.pt` from `MyDrive/c_caption_transformer/c_captions_v3/`
+   in Google Drive as `weights/best.pt`, and the app uses it instead.
 3. ▶️ Run `streamlit run app.py` and open http://127.0.0.1:8502.
 
 ⏱️ On an 8-thread laptop CPU, a program took about 5 seconds, and an explanation or an answer about 1 second.
