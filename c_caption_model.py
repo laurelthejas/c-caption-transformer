@@ -4,10 +4,12 @@ The three model classes are copies of the notebook's, so a checkpoint trained th
 the notebook's generate(), with one addition: a key-value cache, which keeps the attention keys and values of the
 characters already read, so each new character costs one step instead of re-reading the whole text.
 """
+import json
 import os
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -102,19 +104,30 @@ class CCaptionModel:
 
     def __init__(self, checkpoint_path, device):
         global BLOCK_SIZE, N_EMBD, N_HEAD, N_LAYER
-        # weights_only refuses anything in the file except tensors and plain values.
-        checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
-        self.stoi, self.itos = checkpoint["stoi"], checkpoint["itos"]
-        config = checkpoint.get("config", {})   # a checkpoint from the feedback cell has no config: notebook defaults
+        if str(checkpoint_path).endswith(".safetensors"):
+            # The Hugging Face files: the weights in safetensors format, with config.json beside them.
+            from safetensors.torch import load_file
+            info = json.loads((Path(checkpoint_path).parent / "config.json").read_text(encoding="utf-8"))
+            self.itos = dict(enumerate(info["vocab"]))
+            self.stoi = {c: i for i, c in self.itos.items()}
+            config, state = info["config"], load_file(checkpoint_path, device=device)
+            self.step = info.get("training", {}).get("step")
+            self.best_val = info.get("training", {}).get("best_validation_loss")
+        else:
+            # A checkpoint saved by the notebook. weights_only refuses anything except tensors and plain values.
+            checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
+            self.stoi, self.itos = checkpoint["stoi"], checkpoint["itos"]
+            config = checkpoint.get("config", {})   # a checkpoint from the feedback cell has no config: notebook defaults
+            state = checkpoint["model"]
+            self.step = checkpoint.get("iter")
+            self.best_val = checkpoint.get("best_val")
         BLOCK_SIZE = config.get("BLOCK_SIZE", 1024)
         N_EMBD, N_HEAD, N_LAYER = config.get("N_EMBD", 384), config.get("N_HEAD", 6), config.get("N_LAYER", 6)
         self.model = TransformerLanguageModel(len(self.stoi)).to(device)
-        self.model.load_state_dict(checkpoint["model"])
+        self.model.load_state_dict(state)
         self.model.eval()
         self.device = device
         self.use_amp = device == "cuda"
-        self.step = checkpoint.get("iter")
-        self.best_val = checkpoint.get("best_val")
 
     def encode(self, s):
         return [self.stoi[c] for c in s if c in self.stoi]   # unknown characters are skipped, as in the notebook

@@ -9,7 +9,10 @@ import torch
 from c_caption_model import CCaptionModel, clean, compiles, find_compiler, split_program
 
 ROOT = Path(__file__).parent
-CHECKPOINT = Path(os.environ.get("CHECKPOINT", ROOT / "weights" / "best.pt"))
+WEIGHTS = ROOT / "weights"
+# The notebook's checkpoint (best.pt) if present, otherwise the safetensors files published on Hugging Face.
+DEFAULT_CHECKPOINT = WEIGHTS / "best.pt" if (WEIGHTS / "best.pt").exists() else WEIGHTS / "c_caption_transformer.safetensors"
+CHECKPOINT = Path(os.environ.get("CHECKPOINT", DEFAULT_CHECKPOINT))
 HAS_GPU = torch.cuda.is_available()
 DEVICE = "cuda" if HAS_GPU else "cpu"
 COMPILER = find_compiler()
@@ -77,7 +80,7 @@ st.title("📖🖋️ C-Caption Transformer")
 st.caption("A small character-level transformer (about 11M parameters) trained from scratch to write and explain "
            "simple C programs. It imitates patterns from its training data, so read what it writes.")
 
-has_model = CHECKPOINT.exists()
+has_model = CHECKPOINT.exists() and (CHECKPOINT.suffix != ".safetensors" or (CHECKPOINT.parent / "config.json").exists())
 model = load_model(str(CHECKPOINT)) if has_model else None
 
 with st.sidebar:
@@ -99,8 +102,7 @@ with st.sidebar:
     st.caption(f"gcc check: {'available' if COMPILER else 'not available'}")
 
 if not has_model:
-    rel = CHECKPOINT.relative_to(ROOT) if CHECKPOINT.is_relative_to(ROOT) else CHECKPOINT
-    st.warning(f"Trained model not found at `{rel}`. See the README for how to add it.")
+    st.warning(f"Trained model not found in `{CHECKPOINT.parent.name}/`. See the README for how to add it.")
 if COMPILER is None:
     st.info("gcc was not found, so programs are not checked for valid C and Tries is off.")
 
