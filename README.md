@@ -140,3 +140,9 @@ These are not included here and keep their own licenses.
 - [🧩 Autoencoders: Feature Extraction, Colorization and Enhancement](https://github.com/laurelthejas/autoencoders-recognize-colorize-enhance):
   three image autoencoders trained from scratch on CIFAR-10, which recognize objects and find similar images, add
   color to grayscale images, and remove noise and blur.
+- [🧭 Travel Guide Assistant: RAG vs GraphRAG vs Agentic RAG](https://github.com/laurelthejas/travel-guide-assistant):
+  answers questions about 10 city travel guides in three different ways, side by side, running locally on a laptop
+  CPU.
+- [🎙️ State Space Models for Speech: Keyword Spotting and Speech to Text](https://github.com/laurelthejas/state-space-models-speech-recognition):
+  S4D and Mamba-2-style state space models built and trained from scratch, which recognize 35 spoken words and
+  transcribe English speech.
