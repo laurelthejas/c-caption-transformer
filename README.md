@@ -72,7 +72,8 @@ other new tasks.
 1. ☁️ Upload `c_caption_dataset.txt` to Google Drive into `MyDrive/c_caption_transformer/`.
 2. 📓 Open the notebook in Colab (*File → Upload notebook*) and choose *Runtime → Change runtime type → T4 GPU*.
 3. ▶️ Tick `QUICK_TEST` and *Run all* for a one-minute smoke test, then untick it and *Run all* for real training
-   (8,000 steps, roughly 40–50 minutes or more on a free T4; the training cell prints the time left).
+   (8,000 steps, about 28 minutes on a free T4 GPU in the run shown in the notebook; the training cell prints the
+   time left).
 
 💾 Checkpoints are written to `MyDrive/c_caption_transformer/<RUN_NAME>/` every 500 steps, and training resumes from
 `latest.pt` after a disconnect. The model uses `BLOCK_SIZE = 1024`: a typical program with its plan is about 870

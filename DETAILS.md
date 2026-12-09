@@ -1,10 +1,10 @@
 # 📖🖋️ C-Caption Transformer: the notebook and code explained
 
-*How a small transformer learns from scratch to write and explain simple C programs, and how each part of the notebook works.*
+*How an 11M-parameter transformer learns from scratch to write and explain short C programs, and how each part of the notebook works.*
 
 ## 🎯 1. What does it do?
 
-The C-Caption Transformer is a small language model (about 11 million parameters) trained from scratch in Google Colab. It learned three things from one text format:
+The C-Caption Transformer is a language model of about 11 million parameters trained from scratch in Google Colab. It learned three things from one text format:
 
 - **Write a program:** give it a caption, it writes a step-by-step plan, the C code and an English explanation.
 - **Explain code:** give it a C program, it writes an explanation.
@@ -253,7 +253,7 @@ The app's three modes use the notebook's three prompt formats, and its settings 
 - The model imitates patterns. For familiar tasks it writes valid, sensible C; for new tasks it reuses the nearest pattern.
 - Why it answers this way: the model learned from 10,000 programs built from 36 task templates, so for a request outside those patterns, such as adding *and* multiplying in one program, it writes the closest program it has seen. Models such as GPT-2 use the same kind of transformer, but learn from millions of varied documents written by people, with over ten times as many parameters, which is what lets them handle new wordings far better.
 - Explanations can be confidently wrong, and numbers can disagree between the plan, the code and the explanation (for example a binary search on an array that is not sorted).
-- The key takeaway: a model this small learns patterns, not understanding. Bigger models and more varied data push the limits further, but reading what a model writes always matters.
+- The key takeaway: a model of this size learns patterns, not understanding. Bigger models and more varied data push the limits further, but reading what a model writes always matters.
 
 ## 🧪 12. Try it yourself
 
@@ -285,4 +285,5 @@ The model follows published work, with thanks to its authors:
 
 - **Transformer:** Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Łukasz Kaiser and Illia Polosukhin. [*Attention Is All You Need*](https://arxiv.org/abs/1706.03762). NeurIPS 2017. The attention mechanism and the transformer block used here.
 - **Decoder-only language models:** Alec Radford, Karthik Narasimhan, Tim Salimans and Ilya Sutskever. [*Improving Language Understanding by Generative Pre-Training*](https://cdn.openai.com/research-covers/language-unsupervised/language_understanding_paper.pdf). OpenAI, 2018. The GPT design of training a transformer to predict the next token.
+- **Tiny Shakespeare:** the optional extra training text (`USE_SHAKESPEARE`, off by default), compiled by Andrej Karpathy for [char-rnn](https://github.com/karpathy/char-rnn) from the works of William Shakespeare (public domain).
 - **Tools:** PyTorch for the model and training, GCC for checking the programs, and Streamlit for the app.
