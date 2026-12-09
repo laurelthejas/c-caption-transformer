@@ -77,8 +77,8 @@ def run(make_text):
 
 st.set_page_config(page_title="C-Caption Transformer", page_icon="📖")
 st.title("📖🖋️ C-Caption Transformer")
-st.caption("A small character-level transformer (about 11M parameters) trained from scratch to write and explain "
-           "simple C programs. It imitates patterns from its training data, so read what it writes.")
+st.caption("An 11M-parameter character-level transformer trained from scratch to write and explain "
+           "short C programs. It imitates patterns from its training data, so read what it writes.")
 
 has_model = CHECKPOINT.exists() and (CHECKPOINT.suffix != ".safetensors" or (CHECKPOINT.parent / "config.json").exists())
 model = load_model(str(CHECKPOINT)) if has_model else None
