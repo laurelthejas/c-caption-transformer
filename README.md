@@ -153,5 +153,6 @@ These are not included here and keep their own licenses.
   answers questions about 10 city travel guides in three different ways, side by side, running locally on a laptop
   CPU.
 - [🎙️ State Space Models for Speech: Keyword Spotting and Speech to Text](https://github.com/laurelthejas/state-space-models-speech-recognition):
-  S4D and Mamba-2-style state space models built and trained from scratch, which recognize 35 spoken words and
-  transcribe English speech.
+  S4D and Mamba-2-style state space models built and trained from scratch: a keyword spotter for 35 spoken commands,
+  and an open-vocabulary speech recognizer that transcribes English letter by letter, with a character-level language
+  model that corrects its spelling.
