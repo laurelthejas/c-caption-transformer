@@ -5,6 +5,7 @@ the notebook's generate(), with one addition: a key-value cache, which keeps the
 characters already read, so each new character costs one step instead of re-reading the whole text.
 """
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -113,6 +114,10 @@ class CCaptionModel:
             config, state = info["config"], load_file(checkpoint_path, device=device)
             self.step = info.get("training", {}).get("step")
             self.best_val = info.get("training", {}).get("best_validation_loss")
+            # Measured on held-out captions after training (version 2 on): lower scores look unfamiliar.
+            self.familiarity_threshold = info.get("familiarity_threshold")
+            self.question_threshold = info.get("question_familiarity_threshold")   # the same, for questions
+            self.code_threshold = info.get("code_familiarity_threshold")           # and for code to explain
         else:
             # A checkpoint saved by the notebook. weights_only refuses anything except tensors and plain values.
             checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
@@ -121,6 +126,9 @@ class CCaptionModel:
             state = checkpoint["model"]
             self.step = checkpoint.get("iter")
             self.best_val = checkpoint.get("best_val")
+            self.familiarity_threshold = checkpoint.get("familiarity_threshold")
+            self.question_threshold = checkpoint.get("question_familiarity_threshold")
+            self.code_threshold = checkpoint.get("code_familiarity_threshold")
         BLOCK_SIZE = config.get("BLOCK_SIZE", 1024)
         N_EMBD, N_HEAD, N_LAYER = config.get("N_EMBD", 384), config.get("N_HEAD", 6), config.get("N_LAYER", 6)
         self.model = TransformerLanguageModel(len(self.stoi)).to(device)
@@ -157,7 +165,7 @@ class CCaptionModel:
         return m.head(m.ln_f(x)), new_cache
 
     @torch.no_grad()
-    def generate(self, prompt, max_new_chars=1500, temperature=0.7, top_k=20, seed=1337, on_text=None):
+    def generate(self, prompt, max_new_chars=2000, temperature=0.7, top_k=20, seed=1337, on_text=None):
         # Continues the prompt one character at a time until the model writes the END marker, as the notebook does.
         # on_text(text) is called now and then with the text so far.
         generator = torch.Generator(device=self.device).manual_seed(seed)
@@ -190,6 +198,59 @@ class CCaptionModel:
                                                          None, 0)
         return text
 
+    @torch.no_grad()
+    def generate_many(self, prompt, n, max_new_chars=2000, temperature=0.7, top_k=20, seed=1337, on_text=None):
+        # n different continuations of the same prompt, written side by side as one batch (about the cost of one
+        # on a GPU, and well under n times on a CPU). Each stops at the END marker. on_text shows the first one.
+        generator = torch.Generator(device=self.device).manual_seed(seed)
+        ids = torch.tensor([self.encode(prompt)] * n, device=self.device)
+        texts, done = [prompt] * n, [False] * n
+        cache, position = None, 0
+        for i in range(max_new_chars):
+            with torch.autocast(device_type=self.device, dtype=torch.float16, enabled=self.use_amp):
+                if cache is not None and position < BLOCK_SIZE:
+                    logits, cache = self._forward_cached(ids[:, -1:], cache, position)
+                    position += 1
+                else:   # the start, or the window is full: read the last BLOCK_SIZE characters from position 0
+                    window = ids[:, -BLOCK_SIZE:]
+                    logits, cache = self._forward_cached(window, None, 0)
+                    position = window.shape[1]
+            scores = logits[:, -1, :].float() / temperature
+            if top_k:
+                kth = torch.topk(scores, min(top_k, scores.size(-1))).values[:, [-1]]
+                scores[scores < kth] = -float("inf")
+            nxt = torch.multinomial(F.softmax(scores, dim=-1), num_samples=1, generator=generator)
+            ids = torch.cat([ids, nxt], dim=1)
+            for row, c in enumerate(nxt.view(-1).tolist()):
+                if not done[row]:
+                    texts[row] += self.itos[c]
+                    done[row] = texts[row].endswith(END)
+            if all(done):
+                break
+            if on_text and i % 25 == 0:
+                on_text(texts[0])
+        return texts
+
+    @torch.no_grad()
+    def code_familiarity(self, code):
+        # The same score for C code: how much it resembles the programs the model learned to explain.
+        ids = self.encode(code.split("/* Explanation:")[0].split(END)[0].rstrip())[:BLOCK_SIZE]
+        if len(ids) < 2:
+            return 0.0
+        logits, _ = self._forward_cached(torch.tensor([ids], device=self.device), None, 0)
+        logp = F.log_softmax(logits[0, :-1].float(), dim=-1)
+        return logp.gather(1, torch.tensor(ids[1:], device=self.device)[:, None]).mean().item()
+
+    @torch.no_grad()
+    def familiarity(self, caption, kind="Caption"):
+        # Average log-probability of the caption's characters: how much it resembles the captions the model learned.
+        # kind="Question" scores a question the same way.
+        prefix, ids = self.encode(f"/* {kind}: "), self.encode(f"/* {kind}: {caption} */\n")[:BLOCK_SIZE]
+        logits, _ = self._forward_cached(torch.tensor([ids], device=self.device), None, 0)
+        logp = F.log_softmax(logits[0, :-1].float(), dim=-1)
+        picked = logp.gather(1, torch.tensor(ids[1:], device=self.device)[:, None])
+        return picked[len(prefix) - 1:].mean().item()
+
     def write_program(self, caption, **settings):
         # caption -> plan, C program and English explanation
         return self.generate(f"/* Caption: {caption} */\n", **settings)
@@ -202,6 +263,14 @@ class CCaptionModel:
     def ask(self, question, **settings):
         # question -> short answer
         return self.generate(f"/* Question: {question} */\n/* Answer:", max_new_chars=700, **settings)
+
+
+def tidy_question(question):
+    # Write a question the way the training questions are written: capital first letter, "I", a question mark.
+    # Typed in lowercase, a known question looks unfamiliar to the model even though it knows the answer.
+    question = re.sub(r"\bi\b", "I", " ".join(question.split()))
+    question = question[:1].upper() + question[1:]
+    return question if question.endswith("?") else question + "?"
 
 
 def find_compiler():
@@ -218,6 +287,31 @@ def compiles(code, compiler):
                                 timeout=30)
     errors = [line for line in result.stderr.splitlines() if "error" in line]
     return result.returncode == 0, (errors[0] if errors else "")
+
+
+REFUSAL_START = "I was not trained on this topic"   # how the model says it doesn't know (dataset version 2)
+
+
+def is_refusal(text):
+    return REFUSAL_START in text
+
+
+def run_program(code, compiler, stdin="", timeout=5):
+    # Builds the program and runs it. Returns (what it printed, exit code), or None if it does not build or
+    # does not finish in time. A program that reads input gets stdin (empty by default).
+    code = code.split("/* Explanation:")[0].replace(END, "")
+    with tempfile.TemporaryDirectory() as tmp:
+        src, exe = os.path.join(tmp, "prog.c"), os.path.join(tmp, "prog.exe" if os.name == "nt" else "prog")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(code)
+        built = subprocess.run([compiler, "-std=c11", "-w", "-o", exe, src, "-lm"], capture_output=True, timeout=60)
+        if built.returncode:
+            return None
+        try:
+            result = subprocess.run([exe], input=stdin, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
+    return result.stdout.replace("\r\n", "\n"), result.returncode
 
 
 def split_program(output):
