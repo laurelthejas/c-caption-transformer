@@ -14,3 +14,6 @@ weights/
 .idea/
 Thumbs.db
 .DS_Store
+
+# Ratings saved by the app
+feedback/

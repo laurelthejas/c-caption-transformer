@@ -1,16 +1,26 @@
-# 📖🖋️ C-Caption Transformer: the notebook and code explained
+# 📖🖋️ C-Caption Transformer: how it works inside
 
-*How version 1, an 11M-parameter transformer, learns from scratch to write and explain short C programs, how each part of the notebook works, and what version 2 (20M parameters, much broader data) changes.*
+*How the C-Caption Transformer learns to write, plan, explain and answer in C, part by part: the data generator,
+characters and sub-words, the transformer, training, generating, checking, declining and the app. Each section
+covers versions 1, 2 and 3. To run the app or the notebooks, see the [README](README.md). For the history and the
+measured gains, see [VERSIONS.md](VERSIONS.md).*
 
-## 🎯 1. What does it do?
+The whole path for version 3, with the section that explains each part:
 
-The C-Caption Transformer is a language model of about 11 million parameters trained from scratch in Google Colab. It learned three things from one text format:
+![Training: the generator writes the dataset, the text is split into sub-words, and training produces the model, which is checked with a held-out test. Writing an answer: the text so far goes through embeddings, 12 blocks and scores to the next sub-word, which is added to the text, and this repeats until the answer is complete.](images/flow_inside.png)
 
-- **Write a program:** give it a caption, it writes a step-by-step plan, the C code and an English explanation.
-- **Explain code:** give it a C program, it writes an explanation.
-- **Answer questions:** ask about a C topic (such as malloc or pointers), it writes a short answer.
+| Building the model | Using the model | Testing and more |
+|---|---|---|
+| [1. Model abilities](#-1-model-abilities) | [7. Generating](#️-7-generating) | [12. Feedback](#-12-teaching-it-with-feedback) |
+| [2. The dataset generator](#-2-the-dataset-generator) | [8. Planning and reasoning](#-8-planning-and-reasoning) | [13. Model evaluation](#-13-model-evaluation) |
+| [3. Sub-words](#-3-from-characters-to-sub-words) | [9. Checking the output](#-9-checking-the-output) | [14. Things to try](#-14-things-to-try) |
+| [4. The model](#️-4-the-model-a-decoder-only-transformer) | [10. Declining](#-10-declining) | [15. Glossary](#-15-glossary) |
+| [5. Training](#-5-training) | [11. The app](#-11-the-app-apppy) | [16. References](#-16-references) |
+| [6. Preventing overfitting](#️-6-how-overfitting-was-kept-down) |  |  |
 
-*One training example: caption, plan, code, explanation, then // END*
+## 🎯 1. Model abilities
+
+The model learned from written examples. An example of a program has these parts, in this order:
 
 ```c
 /* Caption: Write a program to add 2 numbers. */
@@ -27,358 +37,707 @@ int main(void) {
 // END
 ```
 
-> **The key idea:** the model never sees rules about C. It only reads thousands of examples like the one above and learns to continue text in the same style, one character at a time.
+From examples like this, and similar ones for questions and answers, it learned four abilities:
 
-> This project explores the workings of a transformer by building and training a small one end to end. For real-world applications, the usual approach is to start from a large pretrained model and adapt it through fine-tuning, prompting or RAG.
+| Ability | What the app sends | What the model writes |
+|---|---|---|
+| ✍️ Write a program | `/* Caption: ... */` | the plan, the code and the explanation |
+| 📖 Explain code | the code, then `/* Explanation:` | the explanation |
+| 💬 Answer a question | `/* Question: ... */` then `/* Answer:` | the answer |
+| 🤷 Decline | any of the above, on a topic outside its data | a fixed line saying it was not trained on the topic |
 
-## 💡 2. Five ideas to understand first
+Version 3 also learned to repair programs that do not build. This works from Python, with `model.generate(...)`:
 
-| Idea | In plain words |
-|---|---|
-| **Characters become numbers** | A computer can only calculate with numbers, so every character (`a`, `b`, `{`, `;`, a space…) gets an ID. This model knows 92 different characters. |
-| **Guess the next character** | Training is a guessing game: read some text, guess the next character, check the real one, adjust a little. Repeat millions of times. |
-| **Loss = how wrong the guesses are** | A number that goes down as the model gets better. 0 would mean perfect guesses. |
-| **Attention = looking back** | To guess well, each position looks back at the earlier characters and decides which ones matter (for example, the matching opening brace). |
-| **Learning vs memorizing** | Some programs are kept aside (validation). If the model does well on those too, it learned patterns instead of memorizing the training text. |
+| Ability | What to send | What the model writes |
+|---|---|---|
+| 🔧 Fix a build error | the broken code, then `/* Error:` | what is wrong, then `/* Fixed program: */` and the corrected code |
 
-## 📚 3. The dataset (make_c_dataset.py)
+The model was not given any rules about C. It learned them by continuing examples like the ones above.
 
-Nobody typed 10,000 programs by hand. The script `make_c_dataset.py` generates them from templates and randomly varies the names, types, values, loop styles and comment wording, so the model sees thousands of different programs rather than one program repeated.
+| | Version 1 | Version 2 | Version 3 |
+|---|---|---|---|
+| Parameters | 11.1M | 20.3M | 99.2M |
+| Reads text as | characters (92) | characters (92) | sub-words (8,192) |
+| Notebook | `c_caption_transformer.ipynb` | `v2/c_caption_transformer_v2.ipynb` | `v3/c_caption_transformer_v3.ipynb` |
+| Trained on | Google Colab, one T4 GPU | Google Colab, one T4 GPU | Kaggle, two T4 GPUs |
 
-- 10,000 programs from 36 task families (sums, leap years, GCD, binary search, linked lists, files…).
-- Each program has a caption, a numbered plan written before the code, the code, and an explanation.
-- 876 question-and-answer documents about 73 C topics are added at the end.
-- Running `python make_c_dataset.py` recreates exactly the same file, because the random generator always starts from the same seed.
+## 📚 2. The dataset generator
 
-> **A fair test:** six captions are deliberately never in the dataset, for example “Find the second largest number in an array.” They show whether the model can handle something new.
+A Python script writes every training example, so the data is consistent and repeatable. In versions 2 and 3,
+every program also comes with its correct output.
 
-## 🗺️ 4. A tour of the notebook
+How an example is made:
 
-The notebook has 19 cells in four parts. Settings are form fields (the `#@param` markers), so you can change values in Colab without editing code.
+1. A task family is a Python function, for example "insert values into a binary search tree and print it in order".
+   Each call picks random values, types, names and wording.
+2. The function returns the caption, the plan steps, the C code, the parts of the explanation and the output the C
+   program must print. Python works out that output with C's rules (for example `7 / 2` is 3).
+3. The script assembles the example, varies the names and some words, and adds the explanation, which says what
+   the program prints.
 
-| Cell | What it does |
-|---|---|
-| **⚙️ Settings** | Every setting in one place: run name, data file, steps, model size. QUICK_TEST runs a tiny version in about a minute to catch mistakes. |
-| **🔧 Setup** | Finds the GPU, connects Google Drive and creates the checkpoint folder. |
-| **📚 Load the dataset** | Reads the dataset file, splits it into documents at // END, and keeps some aside for validation. |
-| **✅ Check with gcc** | Asks the C compiler whether the training programs are valid C. |
-| **🔤 Tokenizer + batches** | Turns characters into IDs and cuts random training windows out of the text. |
-| **🏗️ Model** | Defines the transformer: embeddings, attention, blocks. |
-| **🚀 Train** | The training loop. Saves checkpoints and resumes automatically after a disconnect. |
-| **📉 Loss curve** | Draws training and validation loss so you can see learning (and spot memorizing). |
-| **✍️ Use the model** | Loads best.pt and offers write_program, explain_code and ask. |
-| **🔍 Valid and new?** | For each generated program: does gcc accept it, and is it new or a copy? |
-| **💬 Try the model** | Type a caption or question; it writes up to TRIES programs and keeps the first that compiles. |
-| **📝 + 🎓 Feedback** | Mark an answer right or wrong, paste the correct code, and optionally fine-tune a copy of the model on your corrections. |
+*From `v3/make_c_dataset.py`: one example from one family*
 
-## 🔤 5. Turning text into numbers (the tokenizer)
+```python
+out = task()                                   # ask the family for one random program
+if out is None:
+    return None
+cap, headers, code, expl, plan, stdin, expected, sig = out
+```
 
-The notebook makes a list of every character in the data and gives each one an ID. `stoi` means “string to integer” and `itos` is the reverse:
+The `sig` (signature) describes the program's combination of choices, such as "binary search tree, insert, print in
+order". A fixed hash of the signature decides whether that combination is kept out of training and used only in the
+test. The hash is the same on every computer, so no list has to be stored:
 
-*From the 🔤 cell*
+```python
+every = 8 if sig and sig[0] == "mod" else 20      # modifiers are tested by whole task-and-modifier combinations
+return int(hashlib.md5(repr(sig).encode()).hexdigest(), 16) % every == 0
+```
+
+A fixed random seed makes every run produce exactly the same file.
+
+What the version 3 file holds:
+
+| Kind of example | Number | What it teaches |
+|---|---|---|
+| ✍️ Programs with a caption | 392,377 | plan, write and explain |
+| 📖 Code with an explanation only | 144,125 | explain code that has no caption |
+| 💬 Questions and answers | 97,836 | 580 topics, each asked in many ways |
+| 🔧 Program repair | 6,000 | go from a compiler message to a corrected program |
+| 🤷 "Not trained on this topic" answers | 7,309 | decline requests and questions outside the data |
+
+[VERSIONS.md](VERSIONS.md) lists the topics that each version added.
+
+Three more kinds of variety, so the model does not tie a task to one way of writing it:
+
+- 🎨 Plans come in several layouts (numbered, dashes, "First, Then, Finally"), and code in more than one style.
+- ⌨️ More than 22,000 programs read typed input, and many are checked with several different inputs.
+- 📂 More than 600 programs are split into `.c` and `.h` files. Each file starts with a line such as `/* --- file: stack.h --- */`, and
+  the checker splits the text at these lines before building.
+
+Every different program in the version 3 dataset and its test file, about 465,000 in all, went through these checks:
+
+- 🔨 Building: each one is compiled with `gcc -std=c11 -Wall -Werror`, so it has to build without a single warning.
+- ▶️ Running: each one is run, and its output must match the output Python worked out. A few kinds have no fixed output to
+  compare, such as programs that show the current time. Programs that open a window are built, but not run.
+- 🛡️ Memory: the runs on Linux use gcc's AddressSanitizer and UndefinedBehaviorSanitizer, which stop a program on a
+  memory error, a memory leak or undefined behavior, even when its output looks right.
+- 🐧 Systems: programs that need Linux (processes, networking) are checked on Linux. Network programs talk only to
+  this computer's own address, 127.0.0.1, so they are safe to run anywhere.
+- ⚖️ A separate script, `v3/check_dataset.py`, counts where the data is one-sided: caption openers, value ranges,
+  data types, repeated explanation shapes. One-sided data teaches shortcuts, so these counts were used to rebalance it.
+
+| | Version 1 | Version 2 | Version 3 |
+|---|---|---|---|
+| Script | `make_c_dataset.py` | `v2/make_c_dataset.py` | `v3/make_c_dataset.py` |
+| Programs | 10,000 from 36 task families | about 141,000 from 62 families | about 540,000 from more than 270 families |
+| Correct output known | no | yes, worked out in Python | yes, worked out in Python |
+| Checked by running | compiled only | 3,000 sampled programs run, all matched | every different program, about 465,000, nearly all with memory checks |
+| Kept out for the test | six test captions | 1 in 20 combinations (1 in 8 for twists) | the same, plus whole topic pairs for hybrid programs |
+| Q&A | 876 examples, 73 topics | the same, repeated 6 times | 97,836 examples, 580 topics |
+
+## 🔤 3. From characters to sub-words
+
+The model calculates with numbers, so text must first become a list of IDs.
+
+Versions 1 and 2 give each character its own ID. There are 92 different characters in the data:
 
 ```python
 chars = sorted(set(train_text + val_text))
 stoi = {ch: i for i, ch in enumerate(chars)}     # e.g. {'a': 52, ...}
-itos = {i: ch for ch, i in stoi.items()}
-
-def encode(s):            # text -> list of ids
-    return [stoi[c] for c in s if c in stoi]
-
-def decode(ids):          # list of ids -> text
-    return "".join(itos[i] for i in ids)
 ```
 
-To train, `get_batch()` cuts 16 random windows of 1,024 characters out of the text. The target is the same window shifted one character to the right, so at every position the answer is just the next character:
+Version 3 uses sub-words: pieces of text that appear often in the data, learned from the data itself with byte-pair
+encoding (start from single bytes, then keep merging the most frequent neighboring pair until there are 8,192
+pieces). Two settings matter:
+
+*From `v3/train_tokenizer.py`*
+
+```python
+tok.pre_tokenizer = pre_tokenizers.Sequence([pre_tokenizers.Digits(individual_digits=True),
+                                             pre_tokenizers.ByteLevel(add_prefix_space=False)])
+```
+
+- 🔢 Digits stay single, so `120` and `125` share their first two pieces, and the model works with values digit by
+  digit instead of memorizing each number.
+- 🔡 Byte level means every character can still be written, piece by piece from its bytes, so no input is unreadable.
+
+The same line of code, as each version reads it:
+
+```text
+    printf("Sum: %d\n", total);
+
+Versions 1 and 2: 31 units, one per character
+Version 3:        12 units  [   ][ printf][("][Sum][:][ %][d][\][n][",][ total][);]
+```
+
+A window of 2,048 sub-words holds about 2.8 times more text than 2,048 characters, so whole long programs fit and
+training costs less per program. 2,000 samples were turned into sub-words and back, and all 2,000 came out
+identical.
+
+## 🏗️ 4. The model: a decoder-only transformer
+
+Every ID goes through the same path:
+
+IDs → embeddings → a stack of transformer blocks → one score for every possible next unit
+
+Some numbers are chosen by a person before training. They are called hyperparameters, and these four set the size of the
+model:
+
+| Setting | Version 1 | Version 2 | Version 3 | What it does |
+|---|---|---|---|---|
+| 📏 Window (`BLOCK_SIZE`) | 1,024 | 2,048 | 2,048 | how many units the model sees at once; a larger window fits longer programs |
+| 🔢 Width (`N_EMBD`) | 384 | 448 | 768 | how many numbers describe each position; more numbers hold finer detail |
+| 👀 Heads (`N_HEAD`) | 6 | 7 | 12 | how many things each block can follow at once, with 64 numbers per head |
+| 🧱 Blocks (`N_LAYER`) | 6 | 8 | 12 | how many transformer blocks are stacked; more blocks allow more steps of processing |
+
+The hyperparameters of training are in [section 5.4](#54-training-in-stages), and those of writing an answer in
+[section 7](#️-7-generating).
+
+### 4.1 Embeddings: what and where
+
+```python
+x = self.drop(self.tok_emb(idx) + self.pos_emb(torch.arange(T, device=idx.device)))
+```
+
+Each unit gets a learned list of numbers that says what it is, and each position gets one that says where it is.
+Adding the two gives every position both facts.
+
+### 4.2 Multi-head self-attention: looking back
+
+Attention lets every position collect information from earlier positions:
+
+- 🙋 Each position makes a query (what it is looking for), a key (what it contains) and a value (what it passes on).
+- 🎯 A query is compared with every earlier key. Good matches get more weight, and the position collects a weighted
+  mix of their values.
+- ⏪ The causal mask hides later positions, so a position only looks back. That is what decoder-only means, and it is
+  what lets the same model write text one unit at a time.
+- 👀 Several heads run side by side, each with its own queries and keys, so they can follow different things at once:
+  one head can match a closing `}` with its opening `{`, another can track a variable's name, another can look back
+  at the plan step being coded.
+
+*From `c_caption_model.py`*
+
+```python
+q, k, v = self.qkv(x).split(C, dim=2)                       # each (B, T, C)
+q, k, v = (t.view(B, T, N_HEAD, C // N_HEAD).transpose(1, 2) for t in (q, k, v))
+y = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=DROPOUT if self.training else 0.0)
+y = y.transpose(1, 2).contiguous().view(B, T, C)            # glue the heads back together
+```
+
+The match score is the dot product of query and key, divided by the square root of the head size (8 for 64
+numbers) so the scores stay in a range where softmax still spreads the weight.
+
+### 4.3 Feed-forward layer, residual connections and LayerNorm
+
+```python
+x = x + self.attn(self.ln1(x))     # look back at earlier positions
+return x + self.mlp(self.ln2(x))   # think about what was found
+```
+
+- 💡 Feed-forward layer: after attention has collected information, a small two-layer network works on each position
+  on its own. It widens the numbers four times (768 to 3,072 in version 3), applies GELU, a smooth version of "keep
+  positive values, shrink negative ones", and narrows them back.
+- ➕ Residual connections (the `x +`): each layer adds its result to what it received instead of replacing it. The
+  signal and the training feedback can flow straight through all blocks, which is what makes a deep stack trainable.
+- 📏 LayerNorm: before each layer, the numbers at each position are rescaled to a steady range. Without it, values
+  can grow or shrink from block to block and training becomes unstable.
+
+Why LayerNorm and not batch normalization? Both keep the numbers in a steady range. The difference is where they look:
+
+| | What it looks at | What that means |
+|---|---|---|
+| Batch normalization | many examples at once | the result for one text depends on the other texts in the group |
+| LayerNorm | one position of one text | the result is the same, whether the model reads many texts or one |
+
+In training, the model reads many texts at a time. In the app, it writes one answer at a time. LayerNorm works the same way
+in both, so it suits a model that writes text.
+
+### 4.4 The final layer and softmax
+
+The last layer works out how likely each possible next unit is, in two steps:
+
+1. 🔢 Scores: the final layer gives every possible next unit a score, called a logit. A higher score means a better fit.
+   There are 92 scores in versions 1 and 2, one per character, and 8,192 in version 3, one per sub-word.
+2. 📊 Probabilities: softmax turns the scores into probabilities, which are all positive and add up to 1.
+
+A small example with three units. A lower temperature makes the best choice stand out more:
+
+| | Unit A | Unit B | Unit C |
+|---|---|---|---|
+| Raw score | 2.0 | 1.0 | 0.1 |
+| After softmax | 0.66 | 0.24 | 0.10 |
+| After softmax, temperature 0.7 | 0.77 | 0.18 | 0.05 |
+
+### 4.5 Where the 99.2M parameters are (version 3)
+
+| Part | Parameters |
+|---|---|
+| 12 blocks (attention and feed-forward) | 84.9M |
+| Sub-word table (8,192 × 768) | 6.3M |
+| Position table (2,048 × 768) | 1.6M |
+| Final layer (768 → 8,192) | 6.3M |
+| Biases and LayerNorm | 0.1M |
+| Total | 99.2M |
+
+### 4.6 What 11.1M, 20.3M and 99.2M parameters mean
+
+Parameters are the numbers the model learns during training. Together they hold everything it knows about C, plans and
+explanations. A larger model can hold more patterns, and needs more varied examples to fill that space well.
+
+| | Version 1 | Version 2 | Version 3 |
+|---|---|---|---|
+| 🧠 Parameters | 11.1M | 20.3M | 99.2M |
+| 📚 Dataset size | 9 MB | 166 MB | 870 MB |
+| 🧩 Kinds of tasks | 36 | 62 | more than 270 |
+| ⚖️ Characters of text per parameter | about 0.9 | about 8 | about 9 |
+| 🎯 What the size is suited to | short, familiar tasks | more topics, and twists on known tasks | many topics, longer programs, and tasks that bring several skills together |
+
+The model and the dataset grew together:
+
+- 📈 From version 1 to 2, the dataset grew most, about 18 times. The new examples brought the variety that version 1 did not have.
+- 🚀 From version 2 to 3, the model, the dataset and the kinds of tasks each grew about 4 to 5 times, so there is about as much
+  text per parameter as before.
+- 🎨 Variety counts as much as size. Many copies of similar programs add little, so each version also adds new topics, wordings
+  and program structures.
+
+The results improved as all of these grew. Several things changed at once, so the tests show the gain of each version as a
+whole, not the share of one setting. 99.2M parameters is also a practical size: it trains on free GPUs and runs on a laptop.
+
+## 🚀 5. Training
+
+Training shows the model windows of real text and asks it to predict every next unit. The target is the same
+window shifted by one, so one window holds thousands of small tasks at once:
 
 | Input (x) | i | n | t | ␣ | m | a | i | n |
 |---|---|---|---|---|---|---|---|---|
-| **Target (y)** | n | t | ␣ | m | a | i | n | ( |
+| Target (y) | n | t | ␣ | m | a | i | n | ( |
 
-> **In plain words:** every window gives the model 1,024 small quizzes at once: “after these characters, what comes next?”
+Every training step does four things.
 
-## 🏗️ 6. The model: a decoder-only transformer
+1. ➡️ Forward pass: the model scores every possible next unit at every position.
+2. 📉 Loss: cross-entropy measures how unlikely the model found the real next unit, averaged over all positions. 0
+   would be a perfect prediction.
+3. ↩️ Backpropagation: working backwards from the loss through every layer, the chain rule gives each of the millions
+   of weights its gradient, which says how the loss changes if that weight changes a little.
+4. 👣 Optimizer step: AdamW moves every weight a small step against its gradient.
 
-Each character goes through these stages. The numbers are the real settings of the trained model:
-
-**Character IDs** → **Embeddings** (384 numbers each) → **6 transformer blocks** (attention + thinking) → **Scores for all** (92 characters)
-
-### 6.1 Embeddings: meaning plus position
-
-*From the 🏗️ cell*
-
-```python
-self.tok_emb = nn.Embedding(vocab_size, N_EMBD)   # learned vector for each character ("what")
-self.pos_emb = nn.Embedding(BLOCK_SIZE, N_EMBD)   # learned vector for each position ("where")
-...
-x = self.tok_emb(idx) + self.pos_emb(torch.arange(T))
-```
-
-Each character becomes a list of 384 numbers (its “ID card”), and each position 0 to 1,023 gets its own list too. Adding them tells the model both **what** the character is and **where** it is.
-
-Why 384? It is a design choice, `N_EMBD = 384` in the ⚙️ Settings cell, not something calculated: large enough to hold useful patterns, small enough to train on a single free Colab GPU, and it splits evenly across the 6 attention heads (6 × 64 = 384).
-
-### 6.2 Self-attention: looking back
-
-*From the 🏗️ cell (the heart of attention)*
+*From the version 3 training script*
 
 ```python
-q, k, v = self.qkv(x).split(C, dim=2)
-y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_amp):
+    loss = model(x, y)[1] / S["ACCUM"]
+scaler.scale(loss).backward()
+scaler.unscale_(opt)
+torch.nn.utils.clip_grad_norm_(raw.parameters(), 1.0)
+scaler.step(opt)
 ```
 
-- **Query, key, value:** each position asks a question (query), offers a label (key) and carries information (value). Matching queries to keys decides who listens to whom.
-- **is_causal=True:** a position may only look at earlier characters, never ahead. That is what “decoder-only” means: like writing a story one word at a time.
-- **6 heads:** attention runs 6 times in parallel (64 numbers each), so different heads can focus on different things, such as brackets, variable names or the plan.
+### 5.1 AdamW
 
-### 6.3 A block, and the stack
+The optimizer decides how far each weight moves in every training step. The basic method, gradient descent, uses the same
+step size for all weights. AdamW gives each weight its own step size:
 
-*One transformer block*
+- 🧭 Steady direction: if recent steps all pointed the same way, the weight takes a larger step.
+- 🌊 Changing direction: if recent steps kept switching, the weight takes a smaller, more careful step.
+- 🪶 Weight decay (the "W"): every step also pulls the weights slightly toward zero. This keeps them small, which favors
+  simple patterns over memorized details.
+
+Version 3 uses weight decay only on the large weight tables (matrices), not on the small helper values (biases and
+LayerNorm):
 
 ```python
-def forward(self, x):
-    x = x + self.attn(self.ln1(x))     # look at earlier characters
-    return x + self.mlp(self.ln2(x))   # think about what was found
+decay = [p for p in raw.parameters() if p.dim() >= 2]        # weight decay on matrices only, not on biases and norms
+no_decay = [p for p in raw.parameters() if p.dim() < 2]
 ```
 
-LayerNorm keeps the numbers in a stable range, and the “x +” parts (residual connections) let information flow straight through. Six blocks are stacked. At the end, a final layer turns the 384 numbers into one score for each of the 92 characters.
-
-| Setting | Value | Meaning |
-|---|---|---|
-| **BLOCK_SIZE** | 1,024 | Characters the model can see at once (a whole typical program) |
-| **N_EMBD** | 384 | Numbers describing each position |
-| **N_HEAD** | 6 | Attention heads per block (64 numbers each) |
-| **N_LAYER** | 6 | Transformer blocks stacked |
-| **DROPOUT** | 0.2 | Switches off 20% of signals during training, to reduce overfitting (memorizing) |
-| **Parameters** | ≈ 11.1 million | All the learned numbers together |
-
-### 6.4 Softmax: from scores to probabilities
-
-The final layer outputs a raw score (a logit) for each of the 92 characters, and these scores can be any number. Softmax converts them into probabilities that are positive and add up to 1: raise e to the power of each score, then divide each result by their total.
-
-| | Character A | Character B | Character C |
-|---|---|---|---|
-| **Raw score** | 2.0 | 1.0 | 0.1 |
-| **After softmax** | 0.66 | 0.24 | 0.10 |
-| **After softmax, temperature 0.7** | 0.77 | 0.18 | 0.05 |
-
-For example, after `int mai`, suppose the next characters `n`, `l` and `d` get the scores above. Softmax gives `n` a 66% chance of being picked, or 77% at the notebook's temperature of 0.7, so the model will most likely write `main`.
-
-Softmax is used in three places:
-
-- **Attention:** `scaled_dot_product_attention` applies it to the query-key match scores, so each position's attention weights add up to 1.
-- **Training:** `F.cross_entropy` applies it internally as log-softmax, which is why the model outputs raw scores and has no softmax layer of its own.
-- **Generation:** temperature divides the scores before softmax, and top-k sets the excluded scores to minus infinity, which gives them a probability of 0.
-
-*From the ✍️ cell: choosing the next character*
-
-```python
-nxt = torch.multinomial(F.softmax(logits, dim=-1), num_samples=1)
-```
-
-### 6.5 LayerNorm and batch normalization
-
-This model uses LayerNorm, not batch normalization (BatchNorm). BatchNorm rescales each feature using its mean and variance across the examples in a batch, and stores running averages to use at inference. It is common in image models, but its behavior depends on the batch size and differs between training and inference.
-
-LayerNorm computes the mean and variance from the 384 numbers at each position, independently of the rest of the batch. It therefore behaves the same way during training (16 windows) and generation (one sequence).
-
-## 🚀 7. Training: the guessing game
-
-Every training step does four things:
-
-**1. Take a batch** (16 random windows) → **2. Guess** (forward pass + loss) → **3. Find the blame** (backward pass) → **4. Adjust** (optimizer step)
-
-- **AdamW** decides how much to change each of the 11 million numbers, using the gradient (the direction that lowers the loss).
-- **Learning rate schedule:** a short warm-up, then big steps early and smaller steps later (cosine decay), like sanding with coarse then fine sandpaper.
-- **Evaluation every 250 steps:** the loss is measured on training text and on validation text the model never trains on.
-- **Checkpoints:** best.pt (lowest validation loss so far), latest.pt (to resume after Colab disconnects) and a numbered copy every 500 steps, all saved to Google Drive.
-
-*From the 🚀 cell: the learning rate schedule*
+### 5.2 Learning rate: warm-up, then cosine decay
 
 ```python
 def lr_at(step):
-    if step < WARMUP:
-        return LEARNING_RATE * (step + 1) / WARMUP          # warm-up
-    progress = min(1.0, (step - WARMUP) / max(1, MAX_ITERS - WARMUP))
-    return MIN_LR + 0.5 * (LEARNING_RATE - MIN_LR) * (1 + math.cos(math.pi * progress))
+    if step < S["WARMUP"]:
+        return S["LEARNING_RATE"] * (step + 1) / S["WARMUP"]
+    progress = min(1.0, (step - S["WARMUP"]) / max(1, S["MAX_ITERS"] - S["WARMUP"]))
 ```
 
-The real run trained for 8,000 steps on a T4 GPU. The best checkpoint's validation loss was 0.053, with training and validation loss close together, so the model did not memorize the training programs. The validation programs come from the same templates, though, so this shows the model handles new variations of familiar tasks, not new tasks (see section 11). The 📉 cell draws both curves; if they drift apart, the model is memorizing.
+The learning rate sets the general size of the steps. It changes during training:
 
-## ✍️ 8. Using the model: writing one character at a time
+1. 🌅 Warm-up: it starts very small and grows, while AdamW collects its first information about each weight.
+2. 🏃 Early training: it is at its highest, so the model learns fast.
+3. 🎯 Late training: it falls slowly along a smooth curve to a tenth of its highest value, so the model can fine-tune what
+   it learned.
 
-Generation repeats one small step: show the model the text so far, get scores for the next character, pick one, add it, repeat, until the model writes `// END`.
+### 5.3 Keeping training stable and fast
 
-*From the ✍️ cell: the three prompt formats*
+- ✂️ Gradient clipping: if all gradients together are larger than 1.0, they are scaled down, so one unusual batch
+  cannot throw the weights far off.
+- ⚡ Mixed precision: most calculations run in 16-bit numbers, which is faster on a T4 GPU and uses less memory. A loss scaler
+  multiplies the loss before backpropagation so small gradients do not round to zero, then divides it out again.
+- 🤝 Two GPUs (version 3): each GPU trains on different windows, and their gradients are averaged before every update,
+  so both keep identical weights.
+- 🧺 Gradient accumulation (version 3): each GPU adds up the gradients of 4 small batches before one update, which
+  gives the effect of a large batch within the 16 GB memory of a T4.
+- 💾 Checkpoints: `best.pt` (lowest validation loss) and `latest.pt` (to resume after a stop). A resumed run continues
+  exactly where it stopped, with the optimizer's averages.
+
+### 5.4 Training in stages
+
+Versions 2 and 3 train in stages. Each new stage starts from the weights of the one before, adds new examples and uses a
+lower learning rate, so the model learns new topics while it keeps practicing the earlier ones. Version 3 has six stages, and
+its released weights are the average of the last two. Averaging kept the strengths of both and gave the best overall result.
+
+| Setting | Version 1 | Version 2 | Version 3 | What it does |
+|---|---|---|---|---|
+| 👣 Steps (`MAX_ITERS`) | 8,000 | 24,000 (stage 2 from step 18,000) | 43,000 in six stages (the first: 12,000 from scratch, about 6.5 hours) | how many times the weights are updated |
+| 🧺 Text per step (`BATCH_SIZE` × `BLOCK_SIZE`) | 16 windows × 1,024 characters | 8 windows × 2,048 characters | 32 windows × 2,048 sub-words (2 GPUs × 4 × 4) | how much text each update learns from; more text gives a steadier direction |
+| 🏃 Peak learning rate (`LEARNING_RATE`) | 0.001 | 0.001, then 0.0003 in stage 2 | 0.0006 in the first stage, 0.00012 in the last | the largest size of a step; smaller in later stages, to protect what was learned |
+| 🪶 Weight decay | 0.1 | 0.1 | 0.1 (matrices only) | keeps the weights small, which favors simple patterns |
+| 💧 Dropout (`DROPOUT`) | 0.2 | 0.1 | 0 | switches off a random share of signals, so the model does not lean on a few of them |
+
+| Result | Version 1 | Version 2 | Version 3 |
+|---|---|---|---|
+| 📉 Final validation loss | 0.054 | 0.042 | 0.108 per sub-word |
+
+![Training and validation loss of version 3 over 43,000 steps in six stages, with the learning rate of each stage below](images/training_v3.png)
+
+| | In the chart | What it means |
+|---|---|---|
+| 📉 | Loss | How surprised the model is by the next piece of text. Lower means better guesses. |
+| 🟠 | Training loss | Measured on examples the model practices with. |
+| 🔵 | Validation loss | Measured on examples held back from that stage. It stays close to the orange line, so the model learns general patterns and does not only memorize. |
+| ⤴️ | A jump at the start of a stage | New topics have arrived. The model learns them within a few thousand steps. |
+| ✅ | The end of each stage | Every stage ends lower than the one before: from 0.112 after stage 1 to 0.102 after stage 6. |
+| 🏃 | Learning rate, the lower curve | How big each learning step is: big steps first to learn quickly, then smaller ones to refine. |
+
+The first steps, where the loss falls from above 0.7, are outside the picture. Each stage has its own validation examples.
+
+⚖️ The released weights are the average of stages 5 and 6. Their validation loss is 0.108, slightly above stage 6 alone, but
+they gave the best overall result in the tests that build and run the programs, so those tests decided the release.
+
+Validation losses of versions 1 and 2 are per character and version 3's is per sub-word. A sub-word carries more
+text, so it is harder to predict, and the numbers cannot be compared across that change.
+
+## 🛡️ 6. How overfitting was kept down
+
+Overfitting means memorizing the training text instead of learning patterns that carry over to new requests. Six
+things work against it:
+
+1. 🎲 Varied data: the generator varies values, names, types, wording and program layout, so there is no single text
+   to memorize.
+2. 🔎 A validation split: 10% of the programs in versions 1 and 2, 2% of the examples in version 3 (about 6,500 in the last stage) are
+   never trained on. Their loss is measured every few hundred steps next to the training loss; if the two drift
+   apart, the model is memorizing. In all three versions they stayed close together.
+3. 🏅 The best checkpoint: `best.pt` is the weights with the lowest validation loss, not the last ones.
+4. ⚖️ Weight decay: keeps weights small, which favors simpler patterns.
+5. 💧 Dropout: switches off a random share of signals during training, so no single path can carry a memorized answer.
+   Versions 1 and 2 used 0.2 and 0.1. Version 3 uses none, because its data is large and varied enough that
+   training and validation loss stay together without it.
+6. 🧪 The held-out test: the strongest check. Requests kept out of training are given to the model, its programs are
+   compiled and run, and their output is compared with the correct one.
+
+## ✍️ 7. Generating
+
+Writing repeats one step: give the model the text so far, get the probabilities for the next unit, pick one, add
+it, and repeat until the model writes `// END`.
 
 ```python
-def write_program(caption):
-    return generate(f"/* Caption: {caption} */\n")
-
-def explain_code(code):
-    return generate(code + "\n/* Explanation:")
-
-def ask(question):
-    return generate(f"/* Question: {question} */\n/* Answer:")
+def write_program(self, caption, **settings):
+    # caption -> plan, C program and English explanation
+    return self.generate(f"/* Caption: {caption} */\n", **settings)
 ```
 
-- **Temperature (0.7):** lower means safer, more predictable choices; higher means more variety and more mistakes.
-- **Top-k (20):** only the 20 most likely next characters are allowed, which avoids silly picks.
-- **Plan first:** because every training example has a plan before the code, the model writes its steps first and then codes from them, a simple form of “chain of thought”.
-- **Check and retry:** the 💬 cell writes up to 5 programs and keeps the first one that gcc accepts.
+- 🌡️ Temperature (`temperature`, 0.7): sets how varied the choices are. Lower is more predictable, higher is more varied.
+- 🔝 Top-k (`top_k`, 20): the model picks only from the 20 most likely next units, which rules out unlikely ones.
+- 🌱 Seed (`seed`, 1337): the starting number for the random picks. The same seed and settings repeat an answer; a new seed
+  gives a new one.
+- 🗃️ KV cache: attention needs the keys and values of all earlier positions. They are kept from step to step instead
+  of being recomputed, so each new unit costs one small step. A test confirmed that with the same seed this writes
+  exactly the same text as recomputing everything.
+- 🗳️ Several programs at once: `generate_many()` writes several continuations of the same caption side by side as one
+  batch, which costs well under that many separate runs.
 
-> **Honest checks:** the 🔍 cell asks two questions for every program: does gcc accept it, and is it an exact copy of a training program? A good model compiles AND writes new combinations of what it learned. And “compiles” does not mean “correct”: always read the code.
+## 🧭 8. Planning and reasoning
 
-## 🎓 9. Teaching it with feedback
+The model plans because its examples do. In every example with a caption, the plan comes before the code, so the model
+learned to write the steps first. While it writes the code, attention lets it look back at the plan and follow it step by
+step. This is a small, built-in form of thinking before answering.
 
-After trying the model, you can mark its last program 👍 Correct or 👎 Wrong and paste the correct code (the 📝 cell). The code is checked with gcc and saved to Google Drive. Ticking LEARN_NOW in the 🎓 cell fine-tunes a **copy** of the model for about 300 steps on your corrections mixed with normal training data, and shows the answer before and after. A few corrections teach that caption and close rewordings, not brand-new skills.
+Version 3 adds two kinds of reasoning practice:
 
-## 💻 10. Running it on a CPU: the app
+- 👣 Worked steps: more than 1 in 4 programs show a trace between the code and the explanation. It lists the values after
+  each step, and in about 62,000 programs also the calculations behind them. The example below doubles each number,
+  then finds the largest total that fits within 33:
 
-Training needs a GPU, but the trained checkpoint (`best.pt`, saved by your training run) is small enough to run on a normal laptop CPU. The Streamlit app, `app.py`, does this: the README shows how to start it. One trick makes it fast:
+  ```c
+  /* Trace: start -19 18 4 11; scale: (-19)*2=-38, 18*2=36, 4*2=8, 11*2=22 -> -38 36 8 22;
+     best_fill: 8+22 fits in 33 -> 30 */
+  ```
 
-> **The KV cache:** the notebook's generate() re-reads the whole text for every new character, which is fine on a GPU but takes minutes per program on a CPU. Remembering the attention keys and values that were already computed turns each new character into one small step. `c_caption_model.py` does this, and a test confirmed that with the same seed it writes exactly the same text as the notebook's method, including after the text grows past the model's 1,024-character view.
+  The model sees how each result comes about, not only the final output. Python works out every calculation and checks it
+  against the program's correct output.
+- 🧩 Hybrid programs: requests that combine steps from different topics, such as "take a text, measure each word, turn the
+  lengths into points on a grid, mark them". The plan lists the steps, and each step passes its result to the next.
+  Some whole topic pairs never appear together in training, so the test shows whether the model combines steps it
+  learned separately: for 60 of 77 new combinations (78%), the first program printed exactly the right output.
 
-The app's three modes use the notebook's three prompt formats, and its settings are the notebook's: temperature, top-k and **Programs to compare**, which writes that many programs, runs them and shows one only if most of them agree (section 12.4). The model classes in `c_caption_model.py` are exact copies of the notebook's, so a checkpoint from any training run loads in the app.
+| | Version 1 | Version 2 | Version 3 |
+|---|---|---|---|
+| Plan before the code | yes | yes | yes |
+| Worked steps | no | no | yes |
+| Steps combined across topics | no | within a family | across topics, tested on unseen topic pairs |
 
-These screenshots show the app with the version 2 model on a laptop CPU (default settings, seed 1337).
+## ✅ 9. Checking the output
 
-Write a program: the model writes a plan, the code and an explanation. Three programs were written, built and run, and all three printed the same triangle, so the app shows one of them with its output.
+Everything the model writes can be checked with real tools: the C compiler and the program's own output.
 
-![Writing a program for "Print a right triangle of stars with 6 rows."](images/app_write.png)
+- 🔨 Syntax: `compiles()` asks gcc to build the code. When gcc is available, a program that does not build is not
+  shown as the answer.
+- ▶️ Running: `run_program()` builds and runs the code, with optional typed input, and returns what it printed and its
+  exit code.
+- 🗳️ Agreeing: the app writes several programs (3 by default) and runs them all. When the request has values, correct
+  programs print the same thing, so the app shows a program only if most of them agree.
+- 🔍 Explanations: `output_matches()` takes the lines an explanation quotes as output ("It prints "Sum: 15".") and checks
+  that they appear in what the code really printed.
 
-Explain code: the sample program is not in the training data, and the explanation is correct.
+| | Version 1 | Version 2 | Version 3 |
+|---|---|---|---|
+| Notebook | keeps the first program gcc accepts | writes 5, runs them, answers if 3 agree | writes 5, runs them, answers if 3 agree |
+| App, when released | keeps the first program gcc accepts | writes several, runs them, compares | the same, plus typed input and the explain-mode output check |
 
-![Explaining a program that counts the numbers from 3 to 62 except 26](images/app_explain.png)
+## 🤷 10. Declining
 
-Ask a question about one of the C topics in the dataset:
+Knowing when not to answer makes the other answers more trustworthy. Three independent checks take care of it.
 
-![Answering "What does malloc do?"](images/app_ask.png)
+1. 💬 The model's own reply: the training data has examples that answer topics outside the data with one fixed
+   line, so the model learned to write it. `is_refusal()` recognizes that line.
+2. 📏 Familiarity: the model scores how familiar a caption, question or piece of code looks: the average
+   log-probability it gives the text's own units. Text like the training data gets a high score, and new kinds
+   of text a lower one. Each version's thresholds were measured on its own test and are stored with its model files.
+3. 🗳️ Disagreement: if most of the programs it wrote do not agree, the app says that it is not sure instead of showing one.
 
-A request on a topic outside the training data: the model says it was not trained on it, and the familiarity check adds a warning.
+*From `c_caption_model.py`*
 
-![Declining "Play a sound file."](images/app_unknown.png)
+```python
+logp = F.log_softmax(logits[0, :-1].float(), dim=-1)
+picked = logp.gather(1, torch.tensor(ids[1:], device=self.device)[:, None])
+return picked[len(prefix) - 1:].mean().item()
+```
 
-## 📊 11. Results and limits
+| | Version 1 | Version 2 | Version 3 |
+|---|---|---|---|
+| Model's own decline | no | yes (4,500 examples) | yes (7,309 examples) |
+| Familiarity notes | no | caption, question and code | caption, question and code |
+| Unknown topics declined | always answers | 6 of 12 | 67 of 80 |
 
-| Test | Result |
-|---|---|
-| **Familiar task (“Write a program to add 2 numbers.”)** | ✅ Correct plan, code and explanation |
-| **New wording of a familiar task (“…uppercase a string”)** | ✅ Correct |
-| **Familiar task with a twist (“Reverse an array but skip the first element.”)** | ⚠️ Only the familiar half: it reverses the whole array |
-| **New task (“Find the second largest number”, “Armstrong number”)** | ❌ Writes the nearest familiar program instead (find the largest, prime check) |
+## 💻 11. The app (`app.py`)
 
-- The model imitates patterns. For familiar tasks it writes valid, sensible C; for new tasks it reuses the nearest pattern.
-- Why it answers this way: the model learned from 10,000 programs built from 36 task templates, so for a request outside those patterns, such as adding *and* multiplying in one program, it writes the closest program it has seen. Models such as GPT-2 use the same kind of transformer, but learn from millions of varied documents written by people, with over ten times as many parameters, which is what lets them handle new wordings far better.
-- Explanations can be confidently wrong, and numbers can disagree between the plan, the code and the explanation (for example a binary search on an array that is not sorted).
-- The key takeaway: a model of this size learns patterns, not understanding. Bigger models and more varied data push the limits further, but reading what a model writes always matters.
+The Streamlit app runs the trained model on a laptop CPU, with no internet connection needed after the download.
 
-## 🆕 12. Version 2: broader data, a fair test and knowing its limits
+- 📦 Finding the model: it looks for a newly trained `weights/best.pt`, then the published version 3, 2 or 1 files. A
+  checkpoint carries its settings and vocabulary inside; published files come as safetensors weights, a
+  `config.json` and, for version 3, a `tokenizer.json`.
+- 🔐 Checking the files: `files_match()` compares the downloaded files with their published SHA-256 checksums and shows a
+  note if they differ.
+- ⚡ Loading once: `@st.cache_resource` keeps the loaded model in memory across clicks and browser tabs.
+- 🚦 One answer at a time: a lock lets one request use the model at a time; building and running the programs happens
+  outside the lock, so other tabs are not kept waiting.
+- 🔗 Matching results: each result is stored with the request it answers (caption, input, settings), and shown only
+  while that request is unchanged.
+- 🛡️ Running programs: only when the app is served on this computer alone (127.0.0.1). Each program runs in a new
+  temporary folder that is deleted afterwards, with a time limit, a 64 KB output limit, and every process it started
+  stopped at the end. CPU time, memory and the number of processes are limited too: with `ulimit` on Linux and macOS
+  (which also limits the file size), and with a job object on Windows.
 
-Version 1 handles familiar tasks well, but for anything new it writes the nearest program it has seen. Version 2 (`v2/c_caption_transformer_v2.ipynb`) keeps the same kind of model and asks: with much broader data and a bigger model, does it learn to combine what it knows?
+*From `app.py`: writing several programs, then building and running them outside the lock*
 
-The answer is yes, within the task families it learned:
+```python
+outs = run(lambda on_text: model.generate_many(f"/* Caption: {caption} */\n", tries, on_text=on_text, **settings))
+with st.spinner("Building and running the programs..."):      # outside the lock, so other tabs can write
+    runs = [run_program(o, RUNNER, program_input) if RUNNER and not is_refusal(o) else None for o in outs]
+```
 
-- ✅ For requests it never saw, 90% of its programs printed exactly the right output when compiled and run.
-- 🔤 81% of requests were still correct when asked with words it never saw in training.
-- 📖 It explains programs in its training style correctly, including ones it never saw.
-- 🤷 It says it was not trained on some topics outside its data, and the app warns about requests that look unfamiliar.
+These screenshots show the app with version 3 on a laptop CPU, with the default settings and seed 1337. The app uses Streamlit's dark theme here. Light or dark can be chosen in the app's menu
+(⋮ → Settings).
 
-### 12.1 The data (v2/make_c_dataset.py)
+Write a program, for a request kept out of training: the model writes a plan, the code and an explanation. Three programs were written, built and run, and all
+three printed the same output. The explanation names the key idea of a stack and quotes the first and last lines exactly.
 
-- **Version 1's data comes first, unchanged:** the file starts with version 1's 10,000 programs and 876 Q&A documents, character for character.
-- **100,974 new programs from 26 task families:** multi-step arithmetic, functions with up to 6 parameters, loops, star and number patterns, linked lists, stacks and queues, binary search trees, graphs, dynamic programming, sorting and searching, intervals, two pointers, sliding window, tries, graph coloring, grid paths, heaps, hash tables, union-find, topological sort, Dijkstra's shortest paths, backtracking, bit operations, matrices, and familiar requests with a twist ("skip the first number", "only the even ones").
-- **Values in the caption:** a caption such as "Insert 50, 30, 70, 20 and 40 into a binary search tree and print its inorder traversal." has exactly one correct output, so a program can be checked by running it.
-- **Correct by construction:** for every new program, a Python version of the same task computes the output the C program must print (with C's rules, for example that `7 / 2` is 3). A random sample of 3,000 programs was compiled and run: all 3,000 printed exactly that output.
-- **Counting left to the program:** the programs work out the length of an array with `sizeof(values) / sizeof(values[0])` instead of a number typed into the code, so the model never has to count the values.
-- **More ways of asking:** about 30,000 more programs ask for the same tasks in other words, for example "determine" for "find", "display" for "print" and "greatest" for "largest". A few words, such as "work out" and "lowest", are kept out of training so the test can check new wording fairly.
-- **"Not trained on this topic":** 4,500 documents answer requests and C questions on topics outside the data (such as sockets, threads or graphical windows) with one fixed line: `/* Answer: I was not trained on this topic, so I can't write a reliable program for it. */`.
-- **Size:** 146,650 documents, 166 MB. That is too large for GitHub, so the notebook builds the file in a few minutes. The script makes the same random choices every time, so everyone gets exactly the same file.
+![Writing a program for an array stack of size 3 with five pushes; three of three programs printed the same output](images/app_write.png)
 
-### 12.2 A fair test
+Give the programs some input: the request here is for a program that reads an HTTP request, the text a browser sends to a web
+server. The text typed in the box "Input for the programs" goes to all three programs, and all three find the right method,
+path, query, host and number of headers. The task is familiar from training, and the input is new.
 
-The generator describes each program by its combination of choices, such as "binary search tree, insert, then print in order". About 1 in 20 combinations (1 in 8 for the twists) never appear in the training data. They go into the test file `c_caption_heldout_v2.jsonl` with their expected output, together with familiar requests and topics the model never saw. A model that only memorized does well on the familiar requests and poorly on the left-out ones.
+![Writing a program that reads an HTTP request from the input box and prints its parts; three of three programs printed the same output](images/app_input.png)
 
-### 12.3 The model and training
+Combine topics: run-length coding and XOR never appear together in training. The program prints every step, so the app gives
+those real values to the model when it writes the explanation.
 
-| Setting | Version 1 | Version 2 |
+![Writing a program that takes the run-length code of six numbers and then the XOR of all its values](images/app_combine.png)
+
+Explain code, with the program run first: the explanation follows the real values of each step, from the start to the
+last line. This program is also kept out of training.
+
+![Explaining a program that applies ReLU and then a 1 2 1 convolution, next to its actual output](images/app_explain.png)
+
+Ask a question about one of the topics in the dataset:
+
+![Answering "What is a race condition?"](images/app_ask.png)
+
+A request on a topic outside the training data: the model says it was not trained on it, and the familiarity check adds a
+note.
+
+![Declining "Write a program that records sound from the microphone."](images/app_unknown.png)
+
+## 🎓 12. Teaching it with feedback
+
+There are two ways to give feedback.
+
+**In the version 1 and 2 notebooks: correct the model**
+
+1. 📝 Mark the model's last program as right or wrong, and enter the correct code. gcc checks the code, and it is saved to
+   `feedback.jsonl` in Google Drive.
+2. 🎓 Tick `LEARN_NOW` to train a copy of the model for about 300 more steps. The corrections are mixed with normal training
+   data, so the model keeps what it already knows.
+3. 🔍 Compare the answers before and after, which the notebook shows together.
+
+A few corrections are enough to teach one caption and similar wordings of it. Both cells are off by default, so running the
+whole notebook never changes the model by accident.
+
+**In version 3: rate the answers in the app**
+
+A form under each answer records which answer was right and which was wrong. Ratings are saved only on the local computer, in
+`feedback/ratings.jsonl`, one line per rating:
+
+```json
+{"kind": "ask", "prompt": "/* Question: ... */\n/* Answer:", "chosen": [" ..."], "rejected": [" ..."], "time": "..."}
+```
+
+Each line pairs a better answer with a worse one. Rating an answer does not change the model by itself. A separate step learns
+from the saved ratings. The script is made for version 3:
+
+```
+python v3/learn_from_ratings.py
+```
+
+- 🎯 The method is direct preference optimization (DPO). Small updates make the better answer more likely and the worse one
+  less likely, compared with the model before the ratings. Unlike RLHF (reinforcement learning from human feedback), it needs
+  no separate reward model, so it runs on a laptop.
+- 🛑 Training stops once every better answer is clearly preferred, so the model changes as little as possible.
+- 💾 The result goes to `weights/rated/`. The model it started from stays unchanged. To use the new one, set `CHECKPOINT` to
+  `weights/rated/c_caption_transformer.safetensors` before starting the app.
+
+🧪 A small test with 6 rated questions, after about 70 seconds of learning on a laptop CPU:
+
+| | Before | After |
 |---|---|---|
-| **BLOCK_SIZE** | 1,024 | 2,048 (every program fits completely) |
-| **N_EMBD** | 384 | 448 |
-| **N_HEAD** | 6 | 7 (64 numbers each) |
-| **N_LAYER** | 6 | 8 |
-| **DROPOUT** | 0.2 | 0.1 |
-| **Parameters** | ≈ 11.1 million | ≈ 20.3 million |
-| **Training** | 8,000 steps | 24,000 steps in two stages, about 2.5 hours on a T4 GPU |
+| 👍 The 6 rated questions, asked 3 times each | 3 of 18 right | 18 of 18 right |
+| 🗣️ The same questions in other words, asked 3 times each | 11 of 18 right | 12 of 18 right |
+| 💬 30 other questions | 30 right | 28 right |
+| ✍️ Loss on 40 kept-out programs (lower is better) | 0.1060 | 0.1063 |
 
-With so many new programs, the 876 hand-written answers would be a tiny share of the training text, so each answered question is repeated 6 times in it (`QA_REPEAT`). The validation programs are not repeated.
+The two answers that changed for the worse were close neighbors of rated questions. For example, `toupper()` was affected by the
+rated answer about `tolower()`. Rating close neighbors together, each with its own right answer, helps the model keep them
+apart.
 
-Training has two stages. Stage 1 (steps 0 to 18,000) uses the documents before a line marked "Stage 2" in the dataset. Stage 2 (steps 18,000 to 24,000) starts from the best stage 1 weights and uses all documents, which adds the reworded requests and more "not trained on this topic" answers, with a lower learning rate so the new documents are learned without undoing stage 1. Both stages run in one go in the 🚀 cell.
+## 📊 13. Model evaluation
 
-The final model reached a validation loss of 0.042 at step 24,000, with training and validation loss close together.
+Evaluation answers one question: does the model solve requests it has not seen before? Each version was tested more
+strictly than the one before it.
 
-### 12.4 Write several, compare, and decline
+| | Version 1 | Version 2 | Version 3 |
+|---|---|---|---|
+| Test requests | a few chosen captions | 104 | 797 |
+| Requests kept out of training | 6 | 52 | 482 |
+| How a program is judged | read by hand, and compiled | compiled, run, output compared | compiled, run, output compared |
+| Programs written per request | up to 5, until one compiles | 5 | 5 |
+| Also tested | new wordings | explanations, questions, untrained topics | the same, plus new topics, combined topics and build errors |
 
-- **Agreement:** for each request the model writes 5 programs, and gcc builds and runs them. If the caption contains values, at least 3 programs must print the same output; otherwise at least 3 must build and run. If they disagree, the model declines instead of guessing.
-- **Refusal:** if at least 3 of the 5 programs are the "not trained on this topic" line, the model declines.
-- **Familiarity:** the model also scores how familiar a caption looks: the average log-probability it gives the caption's characters. On the test's own captions, 98% score above −0.751; a request below that looks unlike anything in the training data, and the app says so.
-- **Familiar questions:** the app scores questions the same way, after writing them like the training questions (capital first letter, "I", a question mark), since a known question typed in lowercase looks unfamiliar. Below −0.66 it warns that the answer is probably a guess. On 44 test questions this warned for all 23 on unknown topics (such as goto, errno and typedef) and all 5 wrong answers on known topics, and for 1 of the 16 correct answers. The threshold was chosen on these same questions, so treat it as a first estimate.
-- **Familiar code:** for "Explain code", the app scores how familiar the pasted program looks. 80 programs in the training style (half of them never trained on) all scored above −0.36; 7 programs in other styles, such as Hello world, a switch statement or `strtok`, all scored below −0.56, and the model explained all 7 wrongly. Below −0.45 the app warns that the explanation is probably wrong.
+### How one request is tested
 
-### 12.5 Results and limits
+1. ✍️ The model writes 5 programs for the request.
+2. 🔨 Each program is compiled and run.
+3. 🎯 Each output is compared with the correct one, character for character.
+4. 🗳️ If at least 3 programs print the same output, that counts as the model's answer. Otherwise it counts as "not sure".
 
-The test used 104 requests (captions asking for a program): 2 familiar and 2 left-out requests from each of the 26 task families. An answer counts as correct only if the output the programs agree on is exactly right.
+### How to read the results
 
-The first two rows and the unknown topics and questions come from the notebook's 🧪 cell. The other rows come from a second test with the same model, run on a laptop.
-
-| Test | Result |
+| Number | Meaning |
 |---|---|
-| **Requests left out of training** | ✅ 90% correct (47 of 52) |
-| **Familiar requests** | ✅ 81% correct (42 of 52) |
-| **Requests in words kept out of training ("work out" for "find", "lowest" for "smallest")** | ✅ 81% correct (21 of 26) |
-| **Explanations of 104 programs, including ones it never saw** | ✅ all name the right functions and values |
-| **Known C questions (30 from the training data)** | ✅ all 30 answered, none wrongly declined |
-| **Topics it was never trained on (sound, Bluetooth, cryptography, machine learning)** | ⚠️ 6 of 12 declined; the familiarity check flags all 12 |
-| **C questions outside its data (goto, signals, unions, errno, command-line arguments, wide characters)** | ⚠️ 6 of 12 declined; the others get a confident, unrelated answer |
-| **The six test captions from section 3** | ❌ 1 of 6 correct; the others get the nearest familiar program |
+| First program right | how often the first try is correct, without any checking |
+| Answered | how often at least 3 of the 5 programs agree |
+| Right when answered | how often an agreed answer is correct; this is closest to using the app |
 
-- Version 2 combines what it learned within its task families: it did even better on left-out combinations (90%) than on familiar ones (81%), so it learned the patterns instead of memorizing programs.
-- 18 of the 26 families were correct on every test request, among them sorting and searching, binary search trees, graphs, dynamic programming, hash tables, heaps, linked lists, topological sort and union-find.
-- It still only knows its task families. "Find the second largest number" is not one of them, so it finds the largest instead, just like version 1.
-- New wordings are its main weakness. Four of the six test captions are tasks that version 2 was trained on in other words or with other numbers, for example "Program to find the sum of the even numbers from 4 to 34." Asked "Print the sum of the even numbers from 1 to 100.", it printed the even numbers instead of their sum. Only "only the multiples of 3" came out right.
-- Explanations describe the pattern the model recognizes; the model does not follow the code step by step. Programs in the style of its training data get correct explanations, including ones it never saw (like the app's sample in section 10). Change the logic inside a familiar pattern, though, and the explanation stays the same. With two lines added to the sample's loop, `n++;` and `n = n/3;`, n goes back and forth between 1 and 2 and the program never ends, yet with three different seeds the model still answered: "The if inside the loop keeps n only when n != 26 is true. matches counts the numbers that pass." The app's code check does warn for this program, because the two added lines make it look unfamiliar. Following each step of a program needs far larger models trained on far more code.
-- The weakest family was stack and queue operations (1 of 4 correct). With 4 requests per family, single family results are rough; the totals are more reliable.
-- The model itself declines only some unknown topics. The familiarity check catches more, so the app shows a warning for requests that look unfamiliar.
+Validation loss (section 5) is a different measure. It shows how well the model predicts the next piece of text, and is
+used during training. The tests above show whether the programs work.
 
-## 🧪 13. Try it yourself
+### The version 3 test file
 
-1. **Turn the temperature up and down** with TEMPERATURE in the ✍️ cell (0, 0.7, 1.2). When does the code break?
-2. **Try a twist caption:** change a familiar caption slightly and see whether the plan and the code follow your change.
-3. **Explain your own code:** paste a short program in a different style. Is the explanation right?
-4. **Train a tiny model:** tick QUICK_TEST in Colab and Run all. It trains in about a minute; compare its output with the real model's.
-5. **Change the data:** run make_c_dataset.py with fewer programs, train a new run, and compare the loss curves.
+The generator writes the tests to `c_caption_heldout_v3.jsonl`, one per line:
 
-## 📘 14. Glossary
+| Kind | Task | Counts as right when |
+|---|---|---|
+| `familiar` | a request like the training data, with other values | the program prints exactly the right output |
+| `program` | a request kept out of training | the program prints exactly the right output |
+| `explain` | code kept out of training | the explanation states the first and last line of the real output |
+| `qa` | a question wording kept out of training | the model answers; its words are compared with a reference answer |
+| `fix` | a program that does not build | the corrected program builds and prints the right output |
+| `unknown`, `unknown_question` | an untrained topic | the model declines |
+
+The `explain` score covers the output an explanation states. The rest of the explanation is not scored.
+
+Some test requests are closer to the training data than others. For example, the right program may have the same structure as
+one in training, with only other names and values. The test file marks each request, so both groups can be measured separately:
+
+| Mark | Meaning | Share of the held-out programs |
+|---|---|---|
+| `"seen"` | a program with the same structure is in the training data | about 62% |
+| `"new"` | no program in the training data has this structure | about 38% |
+
+The results of all versions are in [VERSIONS.md](VERSIONS.md).
+
+## 🧪 14. Things to try
+
+1. 🌡️ Change the temperature in the ✍️ cell (0, 0.7, 1.2) and see how the code changes.
+2. ✏️ Change a familiar caption slightly and see whether the plan and the code follow the change.
+3. 📋 Paste a short program in a different style into the app's Explain mode and compare the explanation with the real
+   output.
+4. 🚀 Tick QUICK_TEST and run all cells: a test-size model trains in minutes, which is a quick way to see every part work.
+
+## 📘 15. Glossary
 
 | Word | Meaning |
 |---|---|
-| **Transformer** | A neural network that uses attention to decide which earlier parts of the text matter. |
-| **Decoder-only** | Each position may only look back, never ahead. Used for writing text. |
-| **Token** | One unit of text the model reads. Here a token is a single character. |
-| **Embedding** | A learned list of numbers that represents a token or a position. |
-| **Attention head** | One “reader” inside attention; 6 heads read in parallel with different focus. |
-| **Parameters** | The learned numbers inside the model (about 11.1 million here). |
-| **Loss** | How wrong the model's guesses are; training pushes it down. |
-| **Validation set** | Data kept aside to check whether the model learned or memorized. |
-| **Checkpoint** | A saved copy of the model's numbers (best.pt, latest.pt). |
-| **Temperature / top-k** | Settings that control how adventurous the model's choices are. |
-| **Fine-tuning** | Training an already trained model a little more on new examples. |
+| Token | One unit the model reads: a character in versions 1 and 2, a sub-word in version 3. |
+| Sub-word | A piece of text that appears often, learned from the data (8,192 of them in version 3). |
+| Embedding | A learned list of numbers that represents a token or a position. |
+| Attention head | One of several attention units in a block, each following different patterns. |
+| Logit | The raw score for one possible next token, before softmax. |
+| Parameter (weight) | A number the model learns during training. |
+| Hyperparameter | A number chosen by a person before training or writing, such as the window size or the temperature. |
+| Gradient | How the loss changes when one weight changes a little; backpropagation computes it for every weight. |
+| Validation set | Examples never trained on, used to see whether the model learns or memorizes. |
+| Held-out test | Requests kept out of training, checked by running the programs the model writes. |
+| Checkpoint | A saved copy of the weights (best.pt, latest.pt). |
+| Fine-tuning | Training an already trained model a little more on new examples. |
 
-## 📜 15. Credits
+## 📜 16. References
 
-The model follows published work, with thanks to its authors:
+Published methods used in this project, and further reading:
 
-- **Transformer:** Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Łukasz Kaiser and Illia Polosukhin. [*Attention Is All You Need*](https://arxiv.org/abs/1706.03762). NeurIPS 2017. The attention mechanism and the transformer block used here.
-- **Decoder-only language models:** Alec Radford, Karthik Narasimhan, Tim Salimans and Ilya Sutskever. [*Improving Language Understanding by Generative Pre-Training*](https://cdn.openai.com/research-covers/language-unsupervised/language_understanding_paper.pdf). OpenAI, 2018. The GPT design of training a transformer to predict the next token.
-- **Tiny Shakespeare:** the optional extra training text (`USE_SHAKESPEARE`, off by default), compiled by Andrej Karpathy for [char-rnn](https://github.com/karpathy/char-rnn) from the works of William Shakespeare (public domain).
-- **Tools:** PyTorch for the model and training, GCC for checking the programs, and Streamlit for the app.
+- Transformer: Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Łukasz Kaiser
+  and Illia Polosukhin. [*Attention Is All You Need*](https://arxiv.org/abs/1706.03762). NeurIPS 2017. The attention
+  mechanism and the transformer block used here.
+- Decoder-only language models: Alec Radford, Karthik Narasimhan, Tim Salimans and Ilya Sutskever.
+  [*Improving Language Understanding by Generative Pre-Training*](https://cdn.openai.com/research-covers/language-unsupervised/language_understanding_paper.pdf).
+  OpenAI, 2018. The GPT design of training a transformer to predict the next token.
+- Methods used in training and in version 3's vocabulary:
+  [*Decoupled Weight Decay Regularization*](https://arxiv.org/abs/1711.05101) (AdamW, 2019),
+  [*Layer Normalization*](https://arxiv.org/abs/1607.06450) (2016),
+  [*Gaussian Error Linear Units*](https://arxiv.org/abs/1606.08415) (GELU, 2016) and
+  [*Neural Machine Translation of Rare Words with Subword Units*](https://arxiv.org/abs/1508.07909) (byte-pair
+  encoding for sub-words, 2016).
+- Learning from ratings: [Direct Preference Optimization](https://arxiv.org/abs/2305.18290) (DPO, 2023), the method
+  used in `v3/learn_from_ratings.py`.
+- Further reading: [nanoGPT](https://github.com/karpathy/nanoGPT) by Andrej Karpathy, a well-known compact GPT.
+
+All three models were trained only on the datasets made by this project's own scripts.

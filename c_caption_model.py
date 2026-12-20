@@ -3,6 +3,8 @@
 The three model classes are copies of the notebook's, so a checkpoint trained there loads here. Generation follows
 the notebook's generate(), with one addition: a key-value cache, which keeps the attention keys and values of the
 characters already read, so each new character costs one step instead of re-reading the whole text.
+Versions 1 and 2 read one character per step. Version 3 reads sub-words (a learned vocabulary stored with the
+checkpoint); the code below handles both, so "character" in the comments means "token" for version 3.
 """
 import json
 import re
@@ -10,6 +12,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import textwrap
 from pathlib import Path
 
 import torch
@@ -109,9 +112,16 @@ class CCaptionModel:
             # The Hugging Face files: the weights in safetensors format, with config.json beside them.
             from safetensors.torch import load_file
             info = json.loads((Path(checkpoint_path).parent / "config.json").read_text(encoding="utf-8"))
-            self.itos = dict(enumerate(info["vocab"]))
-            self.stoi = {c: i for i, c in self.itos.items()}
+            tokenizer = info.get("tokenizer")      # version 3: the sub-word vocabulary file next to the weights
+            if tokenizer:
+                if Path(tokenizer).name != tokenizer:          # a plain file name only, never a path elsewhere
+                    raise ValueError(f"config.json names an unexpected tokenizer file: {tokenizer!r}")
+                tokenizer = (Path(checkpoint_path).parent / tokenizer).read_text(encoding="utf-8")
+            else:
+                self.itos = dict(enumerate(info["vocab"]))
+                self.stoi = {c: i for i, c in self.itos.items()}
             config, state = info["config"], load_file(checkpoint_path, device=device)
+            self.files_match = files_match(Path(checkpoint_path).parent)
             self.step = info.get("training", {}).get("step")
             self.best_val = info.get("training", {}).get("best_validation_loss")
             # Measured on held-out captions after training (version 2 on): lower scores look unfamiliar.
@@ -121,7 +131,9 @@ class CCaptionModel:
         else:
             # A checkpoint saved by the notebook. weights_only refuses anything except tensors and plain values.
             checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
-            self.stoi, self.itos = checkpoint["stoi"], checkpoint["itos"]
+            tokenizer = checkpoint.get("tokenizer")   # version 3 stores its vocabulary as JSON text
+            if not tokenizer:
+                self.stoi, self.itos = checkpoint["stoi"], checkpoint["itos"]
             config = checkpoint.get("config", {})   # a checkpoint from the feedback cell has no config: notebook defaults
             state = checkpoint["model"]
             self.step = checkpoint.get("iter")
@@ -129,16 +141,40 @@ class CCaptionModel:
             self.familiarity_threshold = checkpoint.get("familiarity_threshold")
             self.question_threshold = checkpoint.get("question_familiarity_threshold")
             self.code_threshold = checkpoint.get("code_familiarity_threshold")
+            self.files_match = None
         BLOCK_SIZE = config.get("BLOCK_SIZE", 1024)
         N_EMBD, N_HEAD, N_LAYER = config.get("N_EMBD", 384), config.get("N_HEAD", 6), config.get("N_LAYER", 6)
-        self.model = TransformerLanguageModel(len(self.stoi)).to(device)
+        self.tokenizer = None
+        if tokenizer:
+            from tokenizers import Tokenizer
+            self.tokenizer = Tokenizer.from_str(tokenizer)
+            # The text of each token on its own: joining them gives back the text, so output can be shown as it grows.
+            self.itos = {i: self.tokenizer.decode([i]) for i in range(self.tokenizer.get_vocab_size())}
+        self.model = TransformerLanguageModel(len(self.itos)).to(device)
         self.model.load_state_dict(state)
         self.model.eval()
         self.device = device
         self.use_amp = device == "cuda"
 
     def encode(self, s):
+        s = s.replace("\t", "    ")                            # the training text never contains tabs
+        if self.tokenizer:
+            return self.tokenizer.encode(s).ids
         return [self.stoi[c] for c in s if c in self.stoi]   # unknown characters are skipped, as in the notebook
+
+    def unknown_characters(self, s):
+        # Characters a character-level model (versions 1 and 2) cannot read; encode() leaves them out.
+        if self.tokenizer:
+            return []
+        return sorted({c for c in s.replace("\t", "    ") if c not in self.stoi})
+
+    @staticmethod
+    def _cut_at_end(text, start):
+        # The text up to and including the END marker if it has appeared after position start, otherwise None.
+        # A sub-word can carry END together with the next characters, so the marker is searched, not just matched
+        # at the very end.
+        k = text.find(END, max(start, len(text) - len(END) - 32))
+        return text[:k + len(END)] if k >= 0 else None
 
     @torch.no_grad()
     def _forward_cached(self, idx, cache, start):
@@ -183,7 +219,9 @@ class CCaptionModel:
             nxt = torch.multinomial(F.softmax(scores, dim=-1), num_samples=1, generator=generator)
             ids.append(nxt.item())
             text += self.itos[nxt.item()]
-            if text.endswith(END):
+            ended = self._cut_at_end(text, len(prompt))
+            if ended is not None:
+                text = ended
                 break
             if on_text and i % 25 == 0:
                 on_text(text)
@@ -224,7 +262,9 @@ class CCaptionModel:
             for row, c in enumerate(nxt.view(-1).tolist()):
                 if not done[row]:
                     texts[row] += self.itos[c]
-                    done[row] = texts[row].endswith(END)
+                    ended = self._cut_at_end(texts[row], len(prompt))
+                    if ended is not None:
+                        texts[row], done[row] = ended, True
             if all(done):
                 break
             if on_text and i % 25 == 0:
@@ -236,7 +276,7 @@ class CCaptionModel:
         # The same score for C code: how much it resembles the programs the model learned to explain.
         ids = self.encode(code.split("/* Explanation:")[0].split(END)[0].rstrip())[:BLOCK_SIZE]
         if len(ids) < 2:
-            return 0.0
+            return None                                       # too short to say anything
         logits, _ = self._forward_cached(torch.tensor([ids], device=self.device), None, 0)
         logp = F.log_softmax(logits[0, :-1].float(), dim=-1)
         return logp.gather(1, torch.tensor(ids[1:], device=self.device)[:, None]).mean().item()
@@ -245,7 +285,9 @@ class CCaptionModel:
     def familiarity(self, caption, kind="Caption"):
         # Average log-probability of the caption's characters: how much it resembles the captions the model learned.
         # kind="Question" scores a question the same way.
-        prefix, ids = self.encode(f"/* {kind}: "), self.encode(f"/* {kind}: {caption} */\n")[:BLOCK_SIZE]
+        # With sub-words the space before the caption joins its first word, so the prefix stops at the colon.
+        prefix = self.encode(f"/* {kind}:" if self.tokenizer else f"/* {kind}: ")
+        ids = self.encode(f"/* {kind}: {caption} */\n")[:BLOCK_SIZE]
         logits, _ = self._forward_cached(torch.tensor([ids], device=self.device), None, 0)
         logp = F.log_softmax(logits[0, :-1].float(), dim=-1)
         picked = logp.gather(1, torch.tensor(ids[1:], device=self.device)[:, None])
@@ -255,20 +297,58 @@ class CCaptionModel:
         # caption -> plan, C program and English explanation
         return self.generate(f"/* Caption: {caption} */\n", **settings)
 
-    def explain_code(self, code, **settings):
-        # C code -> English explanation
+    def explain_code(self, code, printed=None, top_k=None, **settings):
+        # C code -> English explanation. The model may first follow the values in a trace, which helps it state the
+        # right output, so it starts from an open comment. If something else comes out, it is asked directly.
+        # printed: what the code printed when it ran, if known. When it shows each step, the model gets the real values.
+        # Without them it always picks the most likely next piece (top_k=1): a random digit would spoil a calculation.
         code = code.split("/* Explanation:")[0].split(END)[0].rstrip()
-        return self.generate(code + "\n/* Explanation:", max_new_chars=700, **settings)[len(code) + 1:]
+        steps = printed_steps(printed)
+        if steps:
+            trace = "/* " + "\n   ".join(textwrap.wrap(f"Trace: {steps}", 88, break_on_hyphens=False)) + " */\n"
+            return self.generate(code + "\n" + trace + "/* Explanation:", max_new_chars=700, top_k=top_k or 20, **settings)[len(code) + 1:]
+        text = self.generate(code + "\n/*", max_new_chars=1400, top_k=top_k or 1, **settings)[len(code) + 1:]
+        if text.startswith(("/* Trace:", "/* Explanation:")) and "/* Explanation:" in text:
+            return text
+        return self.generate(code + "\n/* Explanation:", max_new_chars=700, top_k=top_k or 1, **settings)[len(code) + 1:]
 
     def ask(self, question, **settings):
         # question -> short answer
         return self.generate(f"/* Question: {question} */\n/* Answer:", max_new_chars=700, **settings)
 
 
+def printed_steps(printed):
+    # The output of a program that prints every step ("Start: 4 7", "After square_all: 16 49") as the model's trace:
+    # "start 4 7; square_all: 16 49". Returns "" for any other program.
+    if not printed or not printed.startswith("Start: "):
+        return ""
+    parts = []                                          # [label, values, rows printed below the label]
+    for line in printed.rstrip().splitlines():
+        step = re.match(r"(?:After (\w+)|(Start)): ?(.*)", line)
+        if step:
+            parts.append([step[1] + ": " if step[1] else "start ", step[3], 0])
+        elif line.startswith("  "):
+            parts[-1][2] += 1
+        elif line.strip():
+            parts.append(["", line.strip(), 0])
+    steps = "; ".join(label + (values or (f"{rows} rows" if rows else "none")) for label, values, rows in parts)
+    if len(steps) > 1000:                               # keep the start and the end of a very long one
+        steps = steps[:700].rsplit("; ", 1)[0] + "; " + steps[-250:].partition("; ")[2]
+    return steps.replace("*/", "* /")
+
+
+def split_trace(text):
+    # The result of explain_code() as (trace, explanation), without the comment marks; the trace may be empty.
+    trace, _, explanation = text.replace(END, "").partition("/* Explanation:")
+    tidy = lambda part: " ".join(part.replace("/*", " ").replace("*/", " ").split())
+    return tidy(trace).removeprefix("Trace:").strip(), tidy(explanation)
+
+
 def tidy_question(question):
     # Write a question the way the training questions are written: capital first letter, "I", a question mark.
     # Typed in lowercase, a known question looks unfamiliar to the model even though it knows the answer.
-    question = re.sub(r"\bi\b", "I", " ".join(question.split()))
+    # "i" becomes "I" only as a word on its own, so code such as i++, a[i] or i = 0 is left alone.
+    question = re.sub(r"(?<!\S)i(?=\s+(?![=+\-*/<>!%&|^])|$|'|[,?](?:\s|$))", "I", " ".join(question.split()))
     question = question[:1].upper() + question[1:]
     return question if question.endswith("?") else question + "?"
 
@@ -283,8 +363,11 @@ def compiles(code, compiler):
         src = os.path.join(tmp, "prog.c")
         with open(src, "w", encoding="utf-8") as f:
             f.write(code.replace(END, ""))
-        result = subprocess.run([compiler, "-std=c11", "-fsyntax-only", src], capture_output=True, text=True,
-                                timeout=30)
+        try:
+            result = subprocess.run([compiler, "-std=c11", "-fsyntax-only", src], capture_output=True, text=True,
+                                    timeout=30, encoding="utf-8", errors="replace")
+        except (subprocess.TimeoutExpired, OSError) as e:
+            return False, f"the check could not run: {type(e).__name__}"
     errors = [line for line in result.stderr.splitlines() if "error" in line]
     return result.returncode == 0, (errors[0] if errors else "")
 
@@ -296,22 +379,186 @@ def is_refusal(text):
     return REFUSAL_START in text
 
 
+OUTPUT_CAP = 64 * 1024        # bytes of program output kept; a program that prints more is stopped
+# On Linux and macOS the program starts through the shell with limits: CPU seconds, file size, memory and number of
+# processes. A limit the system does not support is skipped. On Windows, _limit_on_windows() sets similar limits.
+LIMITS = ("ulimit -t 10 2>/dev/null; ulimit -f 20000 2>/dev/null; ulimit -v 2000000 2>/dev/null; "
+          "{ ulimit -u 2000 || ulimit -p 2000; } 2>/dev/null; exec \"$0\"")   # -p is the same limit in dash
+
+
+def _limit_on_windows(proc):
+    # Puts a just started program into a Windows job object, which limits CPU time (10 s), memory (2 GB) and the number of
+    # processes (32) for the program and everything it starts. Returns the job's handle; closing it ends the whole job.
+    # Returns None if the system does not allow it (or the program has already ended): the time limit still applies.
+    import ctypes
+    from ctypes import wintypes as w
+
+    class Basic(ctypes.Structure):
+        _fields_ = [("ProcessTime", ctypes.c_int64), ("JobTime", ctypes.c_int64), ("Flags", w.DWORD),
+                    ("MinSet", ctypes.c_size_t), ("MaxSet", ctypes.c_size_t), ("ActiveProcesses", w.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("Priority", w.DWORD), ("Scheduling", w.DWORD)]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [("Basic", Basic), ("IoCounters", ctypes.c_uint64 * 6), ("ProcessMemory", ctypes.c_size_t),
+                    ("JobMemory", ctypes.c_size_t), ("PeakProcess", ctypes.c_size_t), ("PeakJob", ctypes.c_size_t)]
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateJobObjectW.restype, k.CreateJobObjectW.argtypes = w.HANDLE, [w.LPVOID, w.LPCWSTR]
+    k.SetInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD]
+    k.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
+    job = k.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    limits = Extended()
+    limits.Basic.ProcessTime = 10 * 10_000_000           # in units of 100 nanoseconds
+    limits.Basic.ActiveProcesses = 32
+    limits.JobMemory = 2_000_000_000
+    limits.Basic.Flags = 0x2 | 0x8 | 0x200 | 0x2000      # CPU time, process count, total memory, end all when closed
+    if (k.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))       # 9: extended limits
+            and k.AssignProcessToJobObject(job, int(proc._handle))):
+        return job
+    _close_job(job)
+    return None
+
+
+def _close_job(job):
+    import ctypes
+    from ctypes import wintypes as w
+    close = ctypes.WinDLL("kernel32").CloseHandle
+    close.argtypes = [w.HANDLE]
+    close(job)
+
+
+def _stop_tree(proc):
+    # Stops the program and every process it started: its process group on Linux and macOS, its process tree on Windows.
+    if os.name == "posix":
+        import signal
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    else:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        proc.kill()
+
+
+def split_files(code):
+    # {file name: text}. A program written as several files marks the start of each with "/* --- file: name.c --- */";
+    # any other program is one file. Names are plain words with .c or .h, so a file cannot land outside the folder.
+    parts = re.split(r"^/\* --- file: (\w+\.[ch]) --- \*/\n", code, flags=re.M)
+    files = dict(zip(parts[1::2], parts[2::2]))
+    if not any(name.endswith(".c") for name in files):
+        return {"prog.c": code}
+    if parts[0].strip() and "main.c" in files:
+        files["main.c"] = parts[0] + files["main.c"]
+    return files
+
+
 def run_program(code, compiler, stdin="", timeout=5):
-    # Builds the program and runs it. Returns (what it printed, exit code), or None if it does not build or
-    # does not finish in time. A program that reads input gets stdin (empty by default).
+    # Builds the program and runs it inside a temporary folder, so any file it writes or deletes there is removed
+    # afterwards. Returns (what it printed, exit code), or None if it does not build, cannot start, or does not finish
+    # in time. A program that reads input gets stdin (empty by default). This is not a sandbox: the program runs with
+    # your account's rights, so only run code you trust.
+    import threading
     code = code.split("/* Explanation:")[0].replace(END, "")
-    with tempfile.TemporaryDirectory() as tmp:
-        src, exe = os.path.join(tmp, "prog.c"), os.path.join(tmp, "prog.exe" if os.name == "nt" else "prog")
-        with open(src, "w", encoding="utf-8") as f:
-            f.write(code)
-        built = subprocess.run([compiler, "-std=c11", "-w", "-o", exe, src, "-lm"], capture_output=True, timeout=60)
+    tmp = tempfile.mkdtemp()
+    try:
+        exe = os.path.join(tmp, "prog.exe" if os.name == "nt" else "prog")
+        files = split_files(code)
+        for name, text in files.items():
+            with open(os.path.join(tmp, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        sources = [os.path.join(tmp, name) for name in files if name.endswith(".c")]
+        try:
+            built = subprocess.run([compiler, "-std=c11", "-w", "-o", exe, *sources, "-lm", "-pthread"], capture_output=True, timeout=60)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
         if built.returncode:
             return None
+        cmd = ["/bin/sh", "-c", LIMITS, exe] if os.name == "posix" else [exe]
         try:
-            result = subprocess.run([exe], input=stdin, capture_output=True, text=True, timeout=timeout)
-        except subprocess.TimeoutExpired:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=tmp,
+                                    start_new_session=os.name == "posix")
+        except OSError:                           # for example a virus scanner blocking the new program
             return None
-    return result.stdout.replace("\r\n", "\n"), result.returncode
+        job = _limit_on_windows(proc) if os.name == "nt" else None
+        out, cut = bytearray(), [False]
+
+        def feed():
+            try:
+                proc.stdin.write(stdin.encode("utf-8"))
+                proc.stdin.close()
+            except OSError:
+                pass
+
+        def read():
+            while True:
+                chunk = proc.stdout.read(4096)
+                if not chunk:
+                    return
+                out.extend(chunk)
+                if len(out) > OUTPUT_CAP:
+                    cut[0] = True
+                    _stop_tree(proc)
+                    return
+        threading.Thread(target=feed, daemon=True).start()
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        reader.join(timeout)
+        try:
+            proc.wait(timeout=0.5 if not reader.is_alive() else 0.01)
+        except subprocess.TimeoutExpired:
+            pass
+        finished = not reader.is_alive() and proc.poll() is not None
+        _stop_tree(proc)                         # also ends anything the program left running
+        if job:
+            _close_job(job)
+        reader.join(2)
+        if not finished and not cut[0]:
+            return None
+        text = out[:OUTPUT_CAP].decode("utf-8", errors="replace").replace("\r\n", "\n")
+        return (text + "\n(output cut)" if cut[0] else text), proc.returncode
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# The training explanations say what a program prints with fixed phrases, so only those sentences are compared.
+OUTPUT_PHRASES = re.compile(r"\bit prints\b|\bthe output (?:is|has)\b|\brunning it shows\b|\bon the screen\b", re.I)
+
+
+def output_matches(explanation, printed):
+    # Explanations quote what the program prints ('it prints "Sum: 5".'). Returns None when the explanation quotes no
+    # output, otherwise whether every quoted line really appears in what the program printed.
+    claims = []
+    for sentence in re.split(r"(?<=[.!?])\s+", explanation):
+        if OUTPUT_PHRASES.search(sentence):
+            claims += [q.strip().removesuffix("...").strip() for q in re.findall(r'"([^"\n]+)"', sentence)]
+    claims = [c for c in claims if c]
+    return all(c in printed for c in claims) if claims else None
+
+
+def files_match(folder):
+    # Compares the files in folder with the SHA-256 sums in its SHA256SUMS.txt, if there is one.
+    # Returns True, False, or None when there is nothing to compare.
+    import hashlib
+    sums = Path(folder) / "SHA256SUMS.txt"
+    if not sums.exists():
+        return None
+    for line in sums.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        digest, name = parts[0], Path(parts[1].lstrip("*")).name
+        f = Path(folder) / name
+        if not f.exists():
+            continue
+        h = hashlib.sha256()
+        with open(f, "rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                h.update(block)
+        if h.hexdigest() != digest.lower():
+            return False
+    return True
 
 
 def split_program(output):
@@ -320,6 +567,14 @@ def split_program(output):
     head, _, tail = code.partition("/* Plan:")
     plan, _, body = tail.partition("*/")
     return head.rstrip(), plan.strip(), body.strip(), clean(explanation)
+
+
+def as_completion(label, text):
+    # A typed answer in the training format: what the model would have written after "/* Answer:" or
+    # "/* Explanation:", wrapped at about 90 characters like the dataset, and ending with the END marker.
+    import textwrap
+    block = "/* " + "\n   ".join(textwrap.wrap(f"{label}: {' '.join(text.split())}", 88)) + " */"
+    return block[len(f"/* {label}:"):] + "\n" + END
 
 
 def clean(text):
