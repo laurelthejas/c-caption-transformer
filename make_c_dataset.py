@@ -4,6 +4,7 @@ make_c_dataset.py - writes the dataset file for the C-Caption Transformer notebo
 Every program starts with  /* Caption: ... */, then a numbered  /* Plan: ... */  (the steps, written
 before the code), the code, an English  /* Explanation: ... */  and finally  // END.
 Question-and-answer documents about C concepts are added at the end.
+All of it is synthetic: this script generates every document from its own templates.
 Usage:  python make_c_dataset.py [number_of_programs] [output_file] [qa_repeats_per_topic]
         python make_c_dataset.py        -> 10000 programs + Q&A, c_caption_dataset.txt
 """

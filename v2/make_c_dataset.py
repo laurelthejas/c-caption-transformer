@@ -11,6 +11,8 @@ WHAT IT MAKES
     The file also has short question-and-answer documents about C, and "not trained on this topic" answers for
     topics that are not in the data.
 
+    All of it is synthetic: this script generates every document from its own templates.
+
 HOW IT WORKS
     Every program comes from a "task family": a function that builds one kind of program (for
     example a linked list or a sorting algorithm). Each time it is called, it picks the values,
@@ -21,7 +23,7 @@ HOW IT WORKS
     the same file every time.
 
 THE FILE, IN ORDER
-    1. The original 10,000 programs and 876 Q&A documents, unchanged from the first version.
+    1. The 10,000 programs and 876 Q&A documents from version 1, unchanged.
     2. About 101,000 programs from 26 new families, and 2,500 "not trained on this topic" answers.
     3. A line marked "Stage 2", then about 30,000 programs that ask for the same tasks in other
        words, and 2,000 more "not trained on this topic" answers. The notebook trains on this part last.
@@ -29,11 +31,11 @@ THE FILE, IN ORDER
     c_caption_heldout_v2.jsonl, together with the output each program should print.
 
 WHERE TO FIND THINGS
-    Original families ........ make_program() and the TASKS list
+    Version 1 families ....... make_program() and the TASKS list
     Version 2 families ....... the functions named t_... after "version 2: execution-checked families"
     "not trained on this topic" answers ... make_refusals()
     Left-out combinations .... held_out()
-    Putting it together ...... make_corpus() (original part), make_v2() (part 2 and the test file),
+    Putting it together ...... make_corpus() (version 1 part), make_v2() (part 2 and the test file),
                                make_stage2() (part 3)
     Checking by running ...... verify()
 
@@ -41,7 +43,7 @@ USAGE
     python make_c_dataset.py                 -> c_caption_dataset_v2.txt + c_caption_heldout_v2.jsonl
     python make_c_dataset.py --verify        -> also compile, run and check every new program (needs gcc)
     python make_c_dataset.py --verify 500    -> the same for a random sample of 500
-    python make_c_dataset.py --original 10000 c_caption_dataset.txt  -> the original dataset, unchanged
+    python make_c_dataset.py --original 10000 c_caption_dataset.txt  -> the version 1 dataset, unchanged
 """
 # Every sample is a small, complete C program that starts with a caption:
 #   /* Caption: <what the program does> */
@@ -2000,7 +2002,7 @@ def plan_block(steps):
 
 
 def make_program(task=None):
-    """One document from an original family (a random one unless task is given): caption, plan, code, explanation."""
+    """One document from a version 1 family (a random one unless task is given): caption, plan, code, explanation."""
     cap, headers, code, expl, plan = (task or R.choice(TASKS))()
     cap = rephrase(cap)
     includes = "\n".join(f"#include <{h}>" for h in sorted(set(headers), key=HEADER_ORDER.index))
@@ -5043,14 +5045,14 @@ def make_stage2(seed, v2_docs):
 if __name__ == "__main__":
     import argparse, json
     ap = argparse.ArgumentParser(description="Write the C-Caption dataset.")
-    ap.add_argument("n", nargs="?", type=int, default=10000, help="programs from the original families")
+    ap.add_argument("n", nargs="?", type=int, default=10000, help="programs from the version 1 families")
     ap.add_argument("out", nargs="?", default="c_caption_dataset_v2.txt")
     ap.add_argument("qa", nargs="?", type=int, default=12, help="Q&A repeats per topic")
-    ap.add_argument("--original", action="store_true", help="only the original dataset (c_caption_dataset.txt)")
+    ap.add_argument("--original", action="store_true", help="only the version 1 dataset (c_caption_dataset.txt)")
     ap.add_argument("--verify", nargs="?", type=int, const=0, default=None, metavar="N",
                     help="compile and run the new programs (all, or a random sample of N) and check their output")
     args = ap.parse_args()
-    # Part 1: the original dataset, exactly as in the first version.
+    # Part 1: the version 1 dataset, unchanged.
     docs = make_corpus(args.n, seed=1337, qa_per_topic=args.qa)
     n_old = len(docs)
     new, more = [], []
@@ -5066,13 +5068,13 @@ if __name__ == "__main__":
             f.writelines(json.dumps(t) + "\n" for t in tests)
         print(f"wrote {len(tests)} held-out test items to {held}")
     text = "\n".join(docs)
-    # The model only knows the characters of the original data, so the new parts may not add any new character.
+    # The model only knows the characters of the version 1 data, so the new parts may not add any new character.
     extra = set(text) - set("\n".join(docs[:n_old]))
     if extra:
-        raise SystemExit(f"new characters outside the original vocabulary: {sorted(extra)}")
+        raise SystemExit(f"new characters outside the version 1 vocabulary: {sorted(extra)}")
     with open(args.out, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
-    print(f"wrote {n_old + len(new) + len(more)} documents ({n_old} original, {len(new) + len(more)} new, "
+    print(f"wrote {n_old + len(new) + len(more)} documents ({n_old} from version 1, {len(new) + len(more)} new, "
           f"of them {len(more)} for stage 2), "
           f"{len(text) / 1e6:.1f} MB, to {args.out}")
     if args.verify is not None and not args.original:
