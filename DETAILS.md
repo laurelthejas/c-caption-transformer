@@ -7,7 +7,7 @@ measured gains, see [VERSIONS.md](VERSIONS.md).*
 
 The whole path for version 3, with the section that explains each part:
 
-![Training: the generator writes the dataset, the text is split into sub-words, and training produces the model, which is checked with a held-out test. Writing an answer: the text so far goes through embeddings, 12 blocks and scores to the next sub-word, which is added to the text, and this repeats until the answer is complete.](images/flow_inside.png)
+![Training: the generator writes the dataset, the text is split into sub-words, and training produces the model, which is checked with a held-out test. Writing an answer: the text so far goes through embeddings, 12 blocks and scores to the next sub-word, which is added to the text, and this repeats until the answer is complete.](images/flow_inside.svg)
 
 | Building the model | Using the model | Testing and more |
 |---|---|---|
@@ -99,9 +99,9 @@ What the version 3 file holds:
 
 | Kind of example | Number | What it teaches |
 |---|---|---|
-| ✍️ Programs with a caption | 392,377 | plan, write and explain |
-| 📖 Code with an explanation only | 144,125 | explain code that has no caption |
-| 💬 Questions and answers | 97,836 | 580 topics, each asked in many ways |
+| ✍️ Programs with a caption | 424,845 | plan, write and explain |
+| 📖 Code with an explanation only | 152,057 | explain code that has no caption |
+| 💬 Questions and answers | 118,076 | 764 topics, each asked in many ways |
 | 🔧 Program repair | 6,000 | go from a compiler message to a corrected program |
 | 🤷 "Not trained on this topic" answers | 7,309 | decline requests and questions outside the data |
 
@@ -114,7 +114,7 @@ Three more kinds of variety, so the model does not tie a task to one way of writ
 - 📂 More than 600 programs are split into `.c` and `.h` files. Each file starts with a line such as `/* --- file: stack.h --- */`, and
   the checker splits the text at these lines before building.
 
-Every different program in the version 3 dataset and its test file, about 465,000 in all, went through these checks:
+Every different program in the version 3 dataset and its test file, about 506,000 in all, went through these checks:
 
 - 🔨 Building: each one is compiled with `gcc -std=c11 -Wall -Werror`, so it has to build without a single warning.
 - ▶️ Running: each one is run, and its output must match the output Python worked out. A few kinds have no fixed output to
@@ -129,11 +129,11 @@ Every different program in the version 3 dataset and its test file, about 465,00
 | | Version 1 | Version 2 | Version 3 |
 |---|---|---|---|
 | Script | `make_c_dataset.py` | `v2/make_c_dataset.py` | `v3/make_c_dataset.py` |
-| Programs | 10,000 from 36 task families | about 141,000 from 62 families | about 540,000 from more than 270 families |
+| Programs | 10,000 from 36 task families | about 141,000 from 62 families | about 577,000 from more than 470 families |
 | Correct output known | no | yes, worked out in Python | yes, worked out in Python |
-| Checked by running | compiled only | 3,000 sampled programs run, all matched | every different program, about 465,000, nearly all with memory checks |
+| Checked by running | compiled only | 3,000 sampled programs run, all matched | every different program, about 506,000, nearly all with memory checks |
 | Kept out for the test | six test captions | 1 in 20 combinations (1 in 8 for twists) | the same, plus whole topic pairs for hybrid programs |
-| Q&A | 876 examples, 73 topics | the same, repeated 6 times | 97,836 examples, 580 topics |
+| Q&A | 876 examples, 73 topics | the same, repeated 6 times | 118,076 examples, 764 topics |
 
 ## 🔤 3. From characters to sub-words
 
@@ -193,7 +193,7 @@ model:
 The hyperparameters of training are in [section 5.4](#54-training-in-stages), and those of writing an answer in
 [section 7](#️-7-generating).
 
-### 4.1 Embeddings: what and where
+### 4.1 Embeddings: token and position
 
 ```python
 x = self.drop(self.tok_emb(idx) + self.pos_emb(torch.arange(T, device=idx.device)))
@@ -287,8 +287,8 @@ explanations. A larger model can hold more patterns, and needs more varied examp
 | | Version 1 | Version 2 | Version 3 |
 |---|---|---|---|
 | 🧠 Parameters | 11.1M | 20.3M | 99.2M |
-| 📚 Dataset size | 9 MB | 166 MB | 870 MB |
-| 🧩 Kinds of tasks | 36 | 62 | more than 270 |
+| 📚 Dataset size | 9 MB | 166 MB | 944 MB |
+| 🧩 Kinds of tasks | 36 | 62 | more than 470 |
 | ⚖️ Characters of text per parameter | about 0.9 | about 8 | about 9 |
 | 🎯 What the size is suited to | short, familiar tasks | more topics, and twists on known tasks | many topics, longer programs, and tasks that bring several skills together |
 
@@ -382,22 +382,23 @@ The learning rate sets the general size of the steps. It changes during training
 ### 5.4 Training in stages
 
 Versions 2 and 3 train in stages. Each new stage starts from the weights of the one before, adds new examples and uses a
-lower learning rate, so the model learns new topics while it keeps practicing the earlier ones. Version 3 has six stages, and
-its released weights are the average of the last two. Averaging kept the strengths of both and gave the best overall result.
+lower learning rate, so the model learns new topics while it keeps practicing the earlier ones. Version 3 has seven stages.
+Stages 5 and 6 were averaged, which kept the strengths of both, and stage 7 starts from that average and adds the 14 newest
+areas, from statistics to robotics.
 
 | Setting | Version 1 | Version 2 | Version 3 | What it does |
 |---|---|---|---|---|
-| 👣 Steps (`MAX_ITERS`) | 8,000 | 24,000 (stage 2 from step 18,000) | 43,000 in six stages (the first: 12,000 from scratch, about 6.5 hours) | how many times the weights are updated |
+| 👣 Steps (`MAX_ITERS`) | 8,000 | 24,000 (stage 2 from step 18,000) | 52,000 in seven stages (the first: 12,000 from scratch, about 6.5 hours; the last: 9,000, about 5 hours) | how many times the weights are updated |
 | 🧺 Text per step (`BATCH_SIZE` × `BLOCK_SIZE`) | 16 windows × 1,024 characters | 8 windows × 2,048 characters | 32 windows × 2,048 sub-words (2 GPUs × 4 × 4) | how much text each update learns from; more text gives a steadier direction |
-| 🏃 Peak learning rate (`LEARNING_RATE`) | 0.001 | 0.001, then 0.0003 in stage 2 | 0.0006 in the first stage, 0.00012 in the last | the largest size of a step; smaller in later stages, to protect what was learned |
+| 🏃 Peak learning rate (`LEARNING_RATE`) | 0.001 | 0.001, then 0.0003 in stage 2 | 0.0006 in the first stage, 0.00015 in the last | the largest size of a step; smaller in later stages, to protect what was learned |
 | 🪶 Weight decay | 0.1 | 0.1 | 0.1 (matrices only) | keeps the weights small, which favors simple patterns |
 | 💧 Dropout (`DROPOUT`) | 0.2 | 0.1 | 0 | switches off a random share of signals, so the model does not lean on a few of them |
 
 | Result | Version 1 | Version 2 | Version 3 |
 |---|---|---|---|
-| 📉 Final validation loss | 0.054 | 0.042 | 0.108 per sub-word |
+| 📉 Final validation loss | 0.054 | 0.042 | 0.107 per sub-word |
 
-![Training and validation loss of version 3 over 43,000 steps in six stages, with the learning rate of each stage below](images/training_v3.png)
+![Training and validation loss of version 3 over 52,000 steps in seven stages, with the learning rate of each stage below](images/training_v3.png)
 
 | | In the chart | What it means |
 |---|---|---|
@@ -405,13 +406,15 @@ its released weights are the average of the last two. Averaging kept the strengt
 | 🟠 | Training loss | Measured on examples the model practices with. |
 | 🔵 | Validation loss | Measured on examples held back from that stage. It stays close to the orange line, so the model learns general patterns and does not only memorize. |
 | ⤴️ | A jump at the start of a stage | New topics have arrived. The model learns them within a few thousand steps. |
-| ✅ | The end of each stage | Every stage ends lower than the one before: from 0.112 after stage 1 to 0.102 after stage 6. |
+| ✅ | The end of each stage | Stages 1 to 6 each end lower than the one before, from 0.112 to 0.102. Stage 7 brings 14 new areas, so its validation examples are new too, and it ends at 0.105. |
 | 🏃 | Learning rate, the lower curve | How big each learning step is: big steps first to learn quickly, then smaller ones to refine. |
 
 The first steps, where the loss falls from above 0.7, are outside the picture. Each stage has its own validation examples.
 
-⚖️ The released weights are the average of stages 5 and 6. Their validation loss is 0.108, slightly above stage 6 alone, but
-they gave the best overall result in the tests that build and run the programs, so those tests decided the release.
+⚖️ Stage 7 starts from the average of stages 5 and 6, which gave the best overall result of those stages in the tests that
+build and run the programs. The released weights are the end of stage 7. On the same tests, they write more programs right
+on the first try than the average did (591 instead of 584 of 797), and 124 of 154 in the newest areas, where the average
+had none.
 
 Validation losses of versions 1 and 2 are per character and version 3's is per sub-word. A sub-word carries more
 text, so it is harder to predict, and the numbers cannot be compared across that change.
@@ -447,8 +450,9 @@ def write_program(self, caption, **settings):
 
 - 🌡️ Temperature (`temperature`, 0.7): sets how varied the choices are. Lower is more predictable, higher is more varied.
 - 🔝 Top-k (`top_k`, 20): the model picks only from the 20 most likely next units, which rules out unlikely ones.
-- 🌱 Seed (`seed`, 1337): the starting number for the random picks. The same seed and settings repeat an answer; a new seed
-  gives a new one.
+- 🌱 Seed (`seed`, 1337): each next unit is picked at random from the likely ones, and the seed is the number that
+  fixes those picks. The same request, settings and seed give the same answer again, so changing one setting at a time
+  shows exactly what that setting does. A new seed gives a new set of picks, and so a fresh answer to the same request.
 - 🗃️ KV cache: attention needs the keys and values of all earlier positions. They are kept from step to step instead
   of being recomputed, so each new unit costs one small step. A test confirmed that with the same seed this writes
   exactly the same text as recomputing everything.
@@ -477,7 +481,7 @@ Version 3 adds two kinds of reasoning practice:
 - 🧩 Hybrid programs: requests that combine steps from different topics, such as "take a text, measure each word, turn the
   lengths into points on a grid, mark them". The plan lists the steps, and each step passes its result to the next.
   Some whole topic pairs never appear together in training, so the test shows whether the model combines steps it
-  learned separately: for 60 of 77 new combinations (78%), the first program printed exactly the right output.
+  learned separately: for 61 of 80 new combinations (76%), the first program printed exactly the right output.
 
 | | Version 1 | Version 2 | Version 3 |
 |---|---|---|---|
@@ -526,7 +530,7 @@ return picked[len(prefix) - 1:].mean().item()
 |---|---|---|---|
 | Model's own decline | no | yes (4,500 examples) | yes (7,309 examples) |
 | Familiarity notes | no | caption, question and code | caption, question and code |
-| Unknown topics declined | always answers | 6 of 12 | 67 of 80 |
+| Unknown topics declined | always answers | 6 of 12 | 65 of 80 |
 
 ## 💻 11. The app (`app.py`)
 
@@ -573,6 +577,12 @@ Combine topics: run-length coding and XOR never appear together in training. The
 those real values to the model when it writes the explanation.
 
 ![Writing a program that takes the run-length code of six numbers and then the XOR of all its values](images/app_combine.png)
+
+A hybrid of two of the newest areas: a cosine transform turns eight pixels into eight coefficients, rounding keeps only 2 of them,
+and the program rebuilds the pixels with an error of at most 3. These exact pixels never appear in training. All three
+programs printed the same correct output, and every number in the explanation matches it.
+
+![Writing a program that compresses eight pixels with a cosine transform and rebuilds them; three of three programs printed the same output](images/app_compress.png)
 
 Explain code, with the program run first: the explanation follows the real values of each step, from the start to the
 last line. This program is also kept out of training.
@@ -646,8 +656,8 @@ strictly than the one before it.
 
 | | Version 1 | Version 2 | Version 3 |
 |---|---|---|---|
-| Test requests | a few chosen captions | 104 | 797 |
-| Requests kept out of training | 6 | 52 | 482 |
+| Test requests | a few chosen captions | 104 | 951 |
+| Requests kept out of training | 6 | 52 | 636 |
 | How a program is judged | read by hand, and compiled | compiled, run, output compared | compiled, run, output compared |
 | Programs written per request | up to 5, until one compiles | 5 | 5 |
 | Also tested | new wordings | explanations, questions, untrained topics | the same, plus new topics, combined topics and build errors |

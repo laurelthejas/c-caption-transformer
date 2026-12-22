@@ -8,7 +8,6 @@ __pycache__/
 *.pt
 *.pth
 weights/
-.streamlit/secrets.toml
 
 # Editor / OS
 .vscode/
