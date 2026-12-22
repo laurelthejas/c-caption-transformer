@@ -58,6 +58,7 @@ USAGE
 #   // END
 # Names, types, values, loop styles and comment wording are randomised, so the
 # model sees thousands of DIFFERENT programs instead of one block repeated.
+import cmath
 import os
 import random
 import re
@@ -2627,7 +2628,7 @@ def casual(cap):
     return rephrase(cap) if imperative and not writes else cap[0].upper() + cap[1:]
 
 
-MAX_DOC = 4000                 # characters; a 2048-token sub-word window holds about 6,000 characters of C
+MAX_DOC = 4000                 # characters; a 2048-token word-piece window holds about 6,000 characters of C
 
 
 # Names that vary from program to program, so the model learns the structure rather than one spelling of it.
@@ -32698,8 +32699,46 @@ def right_ordinals(text, comments_only=True):
     return re.sub(r"/\*.*?\*/", lambda m: fix(m[0]), text, flags=re.S) if comments_only else fix(text)
 
 
+# Declined requests and subjects that are taught since the newer areas were added, and what takes their place. The swap
+# comes last, so that everything else in the file stays as it is.
+NOW_TAUGHT = {
+    "Resize a JPEG image": "Repair a damaged photo file",
+    "Convert a PNG image to grayscale": "Turn a PDF page into a PNG file",
+    "Read the width and height of a BMP file": "Read the shooting date stored in a photo file",
+    "Detect motion with the webcam": "Start a video call with the webcam",
+    "Blink an LED on a GPIO pin": "List the USB devices that are plugged in",
+    "Read the temperature from an I2C sensor": "Print a page on a USB printer",
+    "Lower the smart thermostat at night": "Connect my smart speaker to the doorbell",
+    "Start the robot vacuum every morning": "Open the garage door from my car",
+    "Fly a drone along a planned path": "Register my drone online",
+    "Land my quadcopter when its battery is low": "Watch the live video of my drone on my phone",
+    "Brighten my holiday pictures and save them": "Order prints of my holiday pictures",
+    "calculus derivatives": "organic chemistry",
+    "linear algebra eigenvalues": "ancient Egypt",
+    "probability distributions": "bird migration",
+    "statistics hypothesis tests": "medieval castles",
+    "chatbots": "podcasts",
+    "Wi-Fi routers": "satellite internet",
+    "home automation": "interior design",
+    "Raspberry Pi GPIO": "vinyl records",
+}
+
+
+def swap_declines(docs):
+    """The documents with other subjects in the declines whose own subject is taught now."""
+    swaps = [(re.compile(re.escape(old), re.I), new) for old, new in NOW_TAUGHT.items()]
+    out = []
+    for doc in docs:
+        if REFUSAL in " ".join(doc.split()) or REFUSAL_QA in " ".join(doc.split()):
+            for old, new in swaps:
+                doc = old.sub(lambda m: new if m[0][0].isupper() else new[0].lower() + new[1:], doc)
+        out.append(doc)
+    return out
+
+
 def finish(docs, tests):
     """The last touches on the finished texts: the calculations in the traces, and the ordinals."""
+    docs = swap_declines(docs)
     docs = [right_ordinals(d) if "th" in d else d for d in add_working(docs)]
     for t in tests:
         for key in ("caption", "question"):
@@ -32756,6 +32795,10783 @@ def make_step_practice(seed, tests):
     TOPIC_USE.update(used)
     R.setstate(state)
     return docs, checks
+
+
+# ----------------------------------------------------------------------------- shared builder for the newer areas
+def _js(xs, sep=", "):
+    return sep.join(str(x) for x in xs)
+
+
+def _jf(xs, d=1, sep=", "):
+    return sep.join(f"{x:.{d}f}" for x in xs)
+
+
+def _and(xs):
+    xs = [str(x) for x in xs]
+    return xs[0] if len(xs) == 1 else ", ".join(xs[:-1]) + " and " + xs[-1]
+
+
+def _grid(rows, pad=8):
+    """The rows of a 2D array initializer."""
+    return ",\n".join(" " * pad + "{" + ", ".join(str(v) for v in r) + "}" for r in rows)
+
+
+def make_area(seed, salt, family, kinds, qa, want, per_topic, keep, tests, taken):
+    """Programs and answers of one area: (documents, test items, checks to run)."""
+    rng = random.Random(seed + salt)
+    state = R.getstate()
+    R.seed(seed + salt + 1)                                             # casual() and the layout use R
+    docs, new_tests, checks, seen, kept, misses = [], [], [], set(), 0, 0
+    bag = [f for f, w in kinds for _ in range(w)]
+    while len(docs) < want and misses < 40 * want:
+        f = rng.choice(bag)
+        made = f(rng)
+        if made is None:
+            misses += 1
+            continue
+        caps, headers, plan, code, why, stdin, out = made
+        source = "".join(f"#include <{h}>\n" for h in headers.split()) + "\n" + code
+        if source in seen:
+            misses += 1
+            continue
+        seen.add(source)
+        checks.append((source, stdin, out, family + "_" + f.__name__))
+        tail = comment_block("Explanation", why) + f"\n{END}\n"
+        head, _, rest = source.partition("\n\n")
+        full = f"{head}\n\n{plan_block(plan)}\n{rest}{tail}"
+        if kept < keep and len(docs) > want // (keep + 1) * (kept + 1):  # spread over the kinds; never in training
+            kept += 1
+            new_tests.append({"kind": "program", "family": family, "caption": caps[0], "stdin": stdin, "expected": out, "reference": f"/* Caption: {caps[0]} */\n{full}", "structure": "seen"}
+                             if kept % 3 else {"kind": "explain", "family": family, "prompt": source, "stdin": stdin, "expected": out, "reference": source + tail})
+            continue
+        docs.append(source + tail if rng.random() < 0.2 else f"/* Caption: {casual(rng.choice(caps))} */\n{full}")
+    kept_out = {plain_question(t["question"]) for t in tests if "question" in t} | {plain_question(qs[-1]) for qs, _, _ in qa}
+    for qs, a, spec in qa:
+        new_tests.append({"kind": "qa", "family": family, "question": qs[-1], "answer": a})
+        pool = [(q, 4) for q in qs[:-1]] + list(ask_wordings(spec).items())
+        pool = [(q, w) for q, w in pool if plain_question(q) not in kept_out and plain_question(q) not in taken]
+        bag = []
+        for _ in range(per_topic):
+            if not bag:
+                bag = [q for q, w in pool for _ in range(w)]
+                rng.shuffle(bag)
+            docs.append(f"/* Question: {ask_style(bag.pop(), rng)} */\n{comment_block('Answer', a)}\n{END}\n")
+    R.setstate(state)
+    return docs, new_tests, checks
+
+
+# ----------------------------------------------------------------------------- statistics and probability
+# Written for this dataset with made-up numbers. Python computes every result on its own, so the output is known exactly.
+STATS_SETS = [("daily steps in hundreds", 20, 120), ("bus delays in minutes", 0, 25), ("quiz points", 0, 20), ("plant heights in cm", 5, 60), ("apples per box", 10, 40), ("water levels in cm", 30, 90)]
+
+
+def _st_data(R, lo=6, hi=11):
+    name, a, b = R.choice(STATS_SETS)
+    return name, [R.randint(a, b) for _ in range(R.randint(lo, hi))]
+
+
+def _st_squares(x):
+    m, ss = sum(x) / len(x), 0.0
+    for v in x:
+        ss += (v - m) * (v - m)
+    return m, ss
+
+
+def st_middle(R):
+    name, x = _st_data(R)
+    x[R.randrange(1, len(x))] = x[0]
+    s, n = sorted(x), len(x)
+    mean = sum(x) / n
+    med = s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2
+    best = max(s.count(v) for v in s)
+    mode = next(v for v in s if s.count(v) == best)
+    code = _put(r'''int by_value(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
+
+int main(void) {
+    int data[] = {@x@};
+    int n = sizeof data / sizeof data[0], sum = 0;
+    qsort(data, n, sizeof data[0], by_value);
+    for (int i = 0; i < n; i++) {
+        sum += data[i];
+    }
+    double median = n % 2 ? data[n / 2] : (data[n / 2 - 1] + data[n / 2]) / 2.0;
+    int mode = data[0], most = 0;
+    for (int i = 0; i < n;) {                       /* equal values are neighbors after sorting */
+        int run = 1;
+        while (i + run < n && data[i + run] == data[i]) {
+            run++;
+        }
+        if (run > most) {
+            most = run;
+            mode = data[i];
+        }
+        i += run;
+    }
+    printf("mean %.2f\nmedian %.1f\nmode %d (%d times)\n", (double)sum / n, median, mode, most);
+    return 0;
+}
+''', x=_js(x))
+    return ([f"Find the mean, median and mode of the {name} {_js(x)}.", f"Compute the mean, the median and the mode of {_js(x)}.", "Write a C program that finds the mean, median and mode of an array."], "stdio.h stdlib.h",
+            ["Sort the values with qsort().", "Add them up and divide by the count for the mean.", "Take the middle value, or the average of the two middle values, as the median.", "Find the longest run of equal neighbors for the mode."], code,
+            f"Sorting puts the values in the order {_js(s)}, which makes both the median and the mode easy to read off. The sum {sum(x)} divided by {n} gives a mean of {mean:.2f}. " + (f"With an odd count the median is the middle value {med}. " if n % 2 else f"With an even count the median is halfway between {s[n // 2 - 1]} and {s[n // 2]}, which is {med:.1f}. ") + f"The value {mode} appears {best} times; if several values tie, this program reports the smallest.",
+            "", f"mean {mean:.2f}\nmedian {med:.1f}\nmode {mode} ({best} times)\n")
+
+
+def st_spread(R):
+    name, x = _st_data(R)
+    n = len(x)
+    m, ss = _st_squares(x)
+    if ss == 0:
+        return None
+    pop, sam = ss / n, ss / (n - 1)
+    code = _put(r'''int main(void) {
+    const double data[] = {@x@};
+    int n = sizeof data / sizeof data[0];
+    double mean = 0, squares = 0;
+    for (int i = 0; i < n; i++) {
+        mean += data[i];
+    }
+    mean /= n;
+    for (int i = 0; i < n; i++) {
+        squares += (data[i] - mean) * (data[i] - mean);
+    }
+    printf("mean %.3f\n", mean);
+    printf("population: variance %.3f, standard deviation %.3f\n", squares / n, sqrt(squares / n));
+    printf("sample: variance %.3f, standard deviation %.3f\n", squares / (n - 1), sqrt(squares / (n - 1)));
+    return 0;
+}
+''', x=_js(x))
+    return ([f"Compute the variance and standard deviation of the {name} {_js(x)}, for a population and for a sample.", f"Find the standard deviation of {_js(x)}.", "Write a C program for variance and standard deviation."], "stdio.h math.h",
+            ["Compute the mean.", "Add up the squared distances from the mean.", "Divide by n for a population and by n - 1 for a sample.", "Take square roots for the standard deviations."], code,
+            f"The mean is {m:.3f}, and the squared distances from it add up to {ss:.3f}. Dividing by all {n} values gives the population variance {pop:.3f}. A sample tends to lie closer to its own mean than to the true one, so dividing by {n - 1} corrects for that and gives {sam:.3f}. The square root brings the result back to the unit of the data.",
+            "", f"mean {m:.3f}\npopulation: variance {pop:.3f}, standard deviation {math.sqrt(pop):.3f}\nsample: variance {sam:.3f}, standard deviation {math.sqrt(sam):.3f}\n")
+
+
+def st_histogram(R):
+    name, x = _st_data(R, 12, 20)
+    w = R.choice([5, 10, 20])
+    k = max(x) // w + 1
+    if not 3 <= k <= 9:
+        return None
+    c = [sum(v // w == b for v in x) for b in range(k)]
+    out = "".join(f"{b * w:3d}-{b * w + w - 1:3d} | {'#' * c[b]} {c[b]}\n" for b in range(k))
+    top = c.index(max(c))
+    code = _put(r'''#define WIDTH @w@
+#define BINS @k@
+
+int main(void) {
+    const int data[] = {@x@};
+    int count[BINS] = {0};
+    for (size_t i = 0; i < sizeof data / sizeof data[0]; i++) {
+        count[data[i] / WIDTH]++;                   /* the quotient is the number of the bin */
+    }
+    for (int b = 0; b < BINS; b++) {
+        printf("%3d-%3d | ", b * WIDTH, b * WIDTH + WIDTH - 1);
+        for (int i = 0; i < count[b]; i++) {
+            putchar('#');
+        }
+        printf(" %d\n", count[b]);
+    }
+    return 0;
+}
+''', w=w, k=k, x=_js(x))
+    return ([f"Draw a text histogram of {_js(x)} with bins of width {w}.", f"Group the {name} {_js(x)} into bins of {w} and show the counts as bars.", "Print a histogram in C."], "stdio.h",
+            [f"Use one counter for every range of {w} values.", "Divide each value by the width to find its bin.", "Print one row per bin with a bar as long as its count."], code,
+            f"Whole-number division sends every value to the right bin: {x[0]} / {w} is {x[0] // w}, so {x[0]} is counted in bin {x[0] // w}. The {len(x)} values fill {k} bins, and the tallest bar belongs to the range {top * w} to {top * w + w - 1} with {c[top]} values.", "", out)
+
+
+def st_correlation(R):
+    n, up = R.randint(5, 8), R.choice([-3, -2, 2, 3])
+    x = R.sample(range(1, 15), n)
+    y = [50 + up * v + R.randint(-6, 6) for v in x]
+    mx, my = sum(x) / n, sum(y) / n
+    sxy = sxx = syy = 0.0
+    for a, b in zip(x, y):
+        sxy += (a - mx) * (b - my)
+        sxx += (a - mx) * (a - mx)
+        syy += (b - my) * (b - my)
+    if syy == 0:
+        return None
+    r = sxy / math.sqrt(sxx * syy)
+    code = _put(r'''#define N @n@
+
+int main(void) {
+    const double x[N] = {@x@}, y[N] = {@y@};
+    double mx = 0, my = 0, sxy = 0, sxx = 0, syy = 0;
+    for (int i = 0; i < N; i++) {
+        mx += x[i];
+        my += y[i];
+    }
+    mx /= N;
+    my /= N;
+    for (int i = 0; i < N; i++) {
+        sxy += (x[i] - mx) * (y[i] - my);
+        sxx += (x[i] - mx) * (x[i] - mx);
+        syy += (y[i] - my) * (y[i] - my);
+    }
+    printf("covariance %.3f\ncorrelation %.4f\n", sxy / N, sxy / sqrt(sxx * syy));
+    return 0;
+}
+''', n=n, x=_js(x), y=_js(y))
+    return ([f"Compute the covariance and the correlation coefficient of x = {_js(x)} and y = {_js(y)}.", "Write a C program for the Pearson correlation of two arrays.", f"How strongly do {_js(x)} and {_js(y)} go together? Compute the correlation."], "stdio.h math.h",
+            ["Compute the two means.", "Add up the products of the distances from the means.", "Add up the squared distances of each array.", "Divide by the square root of their product."], code,
+            f"The means are {mx:.3f} and {my:.3f}. A product of distances is positive when both values lie on the same side of their means, so the sum {sxy:.3f} shows the common direction. Dividing by the spreads removes the units and always gives a number between -1 and 1. Here {r:.4f} means that y {'rises' if r > 0 else 'falls'} as x grows{', almost along a straight line' if abs(r) > 0.95 else ''}.",
+            "", f"covariance {sxy / n:.3f}\ncorrelation {r:.4f}\n")
+
+
+def st_line(R):
+    n, a0, b0 = R.randint(4, 7), R.randint(1, 4), R.randint(-5, 9)
+    x = sorted(R.sample(range(0, 12), n))
+    y = [a0 * v + b0 + R.randint(-2, 2) for v in x]
+    q = R.randint(12, 20)
+    sx, sy, sxy, sxx = sum(x), sum(y), sum(a * b for a, b in zip(x, y)), sum(a * a for a in x)
+    a = (n * sxy - sx * sy) / (n * sxx - sx * sx)
+    b = (sy - a * sx) / n
+    if abs(b) < 0.001:
+        return None
+    code = _put(r'''#define N @n@
+
+int main(void) {
+    const double x[N] = {@x@}, y[N] = {@y@};
+    double sx = 0, sy = 0, sxy = 0, sxx = 0;
+    for (int i = 0; i < N; i++) {
+        sx += x[i];
+        sy += y[i];
+        sxy += x[i] * y[i];
+        sxx += x[i] * x[i];
+    }
+    double slope = (N * sxy - sx * sy) / (N * sxx - sx * sx);
+    double start = (sy - slope * sx) / N;
+    printf("y = %.3f * x + %.3f\n", slope, start);
+    printf("x = @q@ gives y = %.3f\n", slope * @q@ + start);
+    return 0;
+}
+''', n=n, x=_js(x), y=_js(y), q=q)
+    pts = ", ".join(f"({p}, {r})" for p, r in zip(x, y))
+    return ([f"Fit a straight line through {pts} with least squares and predict y for x = {q}.", f"Linear regression in C for the points {pts}.", "Write simple linear regression in C without a library."], "stdio.h",
+            ["Add up x, y, x * y and x * x.", "Compute the slope from the four sums.", "Compute where the line starts at x = 0.", f"Put {q} into the line."], code,
+            f"Least squares picks the line whose squared vertical distances to the points are smallest, and four sums are enough to find it: {sx}, {sy}, {sxy} and {sxx}. The slope is ({n} * {sxy} - {sx} * {sy}) / ({n} * {sxx} - {sx} * {sx}) = {a:.3f}, and the line crosses x = 0 at {b:.3f}. For x = {q} it predicts {a * q + b:.3f}.",
+            "", f"y = {a:.3f} * x + {b:.3f}\nx = {q} gives y = {a * q + b:.3f}\n")
+
+
+def st_quartiles(R):
+    name, x = _st_data(R, 7, 12)
+    s, n = sorted(x), len(x)
+
+    def at(p):
+        pos = p * (n - 1)
+        i = int(pos)
+        return s[i] if i + 1 >= n else s[i] + (pos - i) * (s[i + 1] - s[i])
+    q = [at(p) for p in (0.25, 0.5, 0.75)]
+    iqr = q[2] - q[0]
+    low, high = q[0] - 1.5 * iqr, q[2] + 1.5 * iqr
+    bad = [v for v in s if v < low or v > high]
+    out = f"quartiles {q[0]:.2f} {q[1]:.2f} {q[2]:.2f}\nmiddle half spans {iqr:.2f}\noutliers:" + "".join(f" {v}" for v in bad) + ("" if bad else " none") + "\n"
+    code = _put(r'''int by_value(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
+
+double quantile(const int *sorted, int n, double share) {
+    double place = share * (n - 1);
+    int i = (int)place;
+    if (i + 1 >= n) {
+        return sorted[n - 1];
+    }
+    return sorted[i] + (place - i) * (sorted[i + 1] - sorted[i]);     /* between two values */
+}
+
+int main(void) {
+    int data[] = {@x@};
+    int n = sizeof data / sizeof data[0], found = 0;
+    qsort(data, n, sizeof data[0], by_value);
+    double q1 = quantile(data, n, 0.25), q2 = quantile(data, n, 0.5), q3 = quantile(data, n, 0.75);
+    double span = q3 - q1;
+    printf("quartiles %.2f %.2f %.2f\nmiddle half spans %.2f\noutliers:", q1, q2, q3, span);
+    for (int i = 0; i < n; i++) {
+        if (data[i] < q1 - 1.5 * span || data[i] > q3 + 1.5 * span) {
+            printf(" %d", data[i]);
+            found++;
+        }
+    }
+    puts(found ? "" : " none");
+    return 0;
+}
+''', x=_js(x))
+    return ([f"Find the quartiles of {_js(x)} and list the outliers.", f"Compute the quartiles and the interquartile range of the {name} {_js(x)}.", "Write a C function that computes any percentile of an array."], "stdio.h stdlib.h",
+            ["Sort the values.", "Find the place of each quartile and blend its two neighbors.", "Subtract the first quartile from the third.", "Report values more than 1.5 spans outside the quartiles."], code,
+            f"In the sorted list {_js(s)}, a quarter of the way along lies {q[0]:.2f}, the middle is {q[1]:.2f}, and three quarters of the way lies {q[2]:.2f}. The middle half of the values spans {iqr:.2f}, so anything below {low:.2f} or above {high:.2f} counts as an outlier: {_and(bad) if bad else 'there is none'}. Other programs may place quartiles slightly differently, because several rules are in use.", "", out)
+
+
+def st_zscore(R):
+    name, x = _st_data(R, 7, 10)
+    if R.random() < 0.6:
+        x[R.randrange(len(x))] = max(x) * 2 + 30
+    n = len(x)
+    m, ss = _st_squares(x)
+    if ss == 0:
+        return None
+    sd = math.sqrt(ss / n)
+    z = [(v - m) / sd for v in x]
+    if any(abs(abs(t) - 2) < 1e-6 or abs(t) < 0.005 for t in z):
+        return None
+    out = "".join(f"{v}: z = {t:.2f}{'  unusual' if abs(t) > 2 else ''}\n" for v, t in zip(x, z))
+    odd = [v for v, t in zip(x, z) if abs(t) > 2]
+    code = _put(r'''#define N @n@
+
+int main(void) {
+    const int data[N] = {@x@};
+    double mean = 0, squares = 0;
+    for (int i = 0; i < N; i++) {
+        mean += data[i];
+    }
+    mean /= N;
+    for (int i = 0; i < N; i++) {
+        squares += (data[i] - mean) * (data[i] - mean);
+    }
+    double deviation = sqrt(squares / N);
+    for (int i = 0; i < N; i++) {
+        double z = (data[i] - mean) / deviation;    /* how many deviations away from the mean */
+        printf("%d: z = %.2f%s\n", data[i], z, fabs(z) > 2 ? "  unusual" : "");
+    }
+    return 0;
+}
+''', n=n, x=_js(x))
+    return ([f"Compute the z-score of every value in {_js(x)} and mark those beyond 2.", f"Standardize the {name} {_js(x)} and flag unusual values.", "Write a C program that turns an array into z-scores."], "stdio.h math.h",
+            ["Compute the mean and the standard deviation.", "Subtract the mean from each value and divide by the deviation.", "Mark values more than 2 deviations away."], code,
+            f"A z-score says how many standard deviations a value lies above or below the mean. With mean {m:.2f} and deviation {sd:.2f}, the first value {x[0]} gets ({x[0]} - {m:.2f}) / {sd:.2f} = {z[0]:.2f}. " + (f"More than 2 deviations away: {_and(odd)}." if odd else "No value is more than 2 deviations away, so none is marked."), "", out)
+
+
+def st_running(R):
+    x = [R.randint(1, 60) for _ in range(R.randint(4, 7))]
+    m = s = 0.0
+    out = ""
+    for i, v in enumerate(x, 1):
+        d = v - m
+        m += d / i
+        s += d * (v - m)
+        out += f"after {i}: mean {m:.3f}, variance {s / i:.3f}\n"
+    code = r'''int main(void) {
+    double value, mean = 0, squares = 0;
+    int n = 0;
+    while (scanf("%lf", &value) == 1) {             /* no array: old values are not needed again */
+        n++;
+        double before = value - mean;
+        mean += before / n;
+        squares += before * (value - mean);
+        printf("after %d: mean %.3f, variance %.3f\n", n, mean, squares / n);
+    }
+    return 0;
+}
+''' if R.random() < 0.5 else _put(r'''typedef struct {
+    int n;
+    double mean, squares;
+} Running;
+
+void add(Running *r, double value) {
+    double before = value - r->mean;
+    r->n++;
+    r->mean += before / r->n;
+    r->squares += before * (value - r->mean);
+}
+
+int main(void) {
+    Running r = {0, 0, 0};
+    const double data[] = {@x@};
+    for (size_t i = 0; i < sizeof data / sizeof data[0]; i++) {
+        add(&r, data[i]);
+        printf("after %d: mean %.3f, variance %.3f\n", r.n, r.mean, r.squares / r.n);
+    }
+    return 0;
+}
+''', x=_js(x))
+    reads = "scanf" in code
+    return ([f"Read numbers until the input ends and print the mean and variance after each one, without storing them. Example input: {_js(x, ' ')}" if reads else f"Update the mean and variance after each of the values {_js(x)} with a running struct.", "Keep a running mean and variance of a stream of numbers in C.", "Update the variance one value at a time."], "stdio.h",
+            ["Count each new value.", "Move the mean by a share of the distance to the new value.", "Add the product of the distances before and after the move.", "Divide by the count to get the variance."], code,
+            f"Each new value pulls the mean toward it by 1/n of the distance, so three numbers are enough however many values follow. The second value {x[1]} moves the mean from {x[0]:.3f} to {(x[0] + x[1]) / 2:.3f}. After all {len(x)} values the mean is {m:.3f} and the variance {s / len(x):.3f}, the same as a program with two passes would find, up to rounding.",
+            _js(x, " ") + "\n" if reads else "", out)
+
+
+def st_interval(R):
+    name, x = _st_data(R, 8, 12)
+    n = len(x)
+    m, ss = _st_squares(x)
+    if ss == 0:
+        return None
+    err = math.sqrt(ss / (n - 1)) / math.sqrt(n)
+    lo, hi = m - 1.96 * err, m + 1.96 * err
+    code = _put(r'''int main(void) {
+    const double data[] = {@x@};
+    int n = sizeof data / sizeof data[0];
+    double mean = 0, squares = 0;
+    for (int i = 0; i < n; i++) {
+        mean += data[i];
+    }
+    mean /= n;
+    for (int i = 0; i < n; i++) {
+        squares += (data[i] - mean) * (data[i] - mean);
+    }
+    double error = sqrt(squares / (n - 1)) / sqrt(n);   /* how much the mean itself may vary */
+    printf("mean %.2f, standard error %.3f\n", mean, error);
+    printf("about 95%%: %.2f to %.2f\n", mean - 1.96 * error, mean + 1.96 * error);
+    return 0;
+}
+''', x=_js(x))
+    return ([f"Estimate a 95% confidence interval for the mean of the {name} {_js(x)}.", f"Compute the standard error and a rough 95% interval for {_js(x)}.", "Write a confidence interval for a mean in C."], "stdio.h math.h",
+            ["Compute the mean and the sample standard deviation.", "Divide the deviation by the square root of n for the standard error.", "Go 1.96 standard errors to both sides of the mean."], code,
+            f"The mean {m:.2f} comes from only {n} values, so it is uncertain. Its standard error {err:.3f} shrinks with the square root of the number of values, which means four times the data halves it. The interval runs from {lo:.2f} to {hi:.2f}. The factor 1.96 comes from the normal curve; for so few values a t-table would give a slightly wider interval.",
+            "", f"mean {m:.2f}, standard error {err:.3f}\nabout 95%: {lo:.2f} to {hi:.2f}\n")
+
+
+def pr_dice(R):
+    n, s = R.randint(2, 5), R.choice([4, 6, 6, 6, 8])
+    t = R.randint(n + 2, n * s - 2)
+    ways = [1]
+    for _ in range(n):
+        new = [0] * (len(ways) + s)
+        for a, w in enumerate(ways):
+            for f in range(1, s + 1):
+                new[a + f] += w
+        ways = new
+    total = s ** n
+    code = _put(r'''#define DICE @n@
+#define SIDES @s@
+
+int main(void) {
+    long ways[DICE * SIDES + 1] = {1}, total = 1;   /* one way to reach 0 with no dice */
+    for (int d = 0; d < DICE; d++) {
+        for (int sum = DICE * SIDES; sum >= 0; sum--) {
+            ways[sum] = 0;
+            for (int face = 1; face <= SIDES && face <= sum; face++) {
+                ways[sum] += ways[sum - face];      /* smaller sums still hold the old counts */
+            }
+        }
+        total *= SIDES;
+    }
+    printf("%ld of %ld rolls give @t@, probability %.4f\n", ways[@t@], total, (double)ways[@t@] / total);
+    return 0;
+}
+''', n=n, s=s, t=t)
+    return ([f"What is the probability that {n} dice with {s} sides add up to {t}?", f"Count the rolls of {n} {s}-sided dice whose sum is {t} and print the probability.", "Compute the probability of a dice sum in C."], "stdio.h",
+            ["Start with one way to reach the sum 0.", "Add one die at a time: a sum is reached from every smaller sum by one face.", "Go from large sums to small ones, so old counts are still there.", "Divide the ways by all possible rolls."], code,
+            f"Listing all {s}^{n} = {total} rolls is not needed: the ways to reach a sum with one more die are the ways of the sums 1 to {s} below it, added together. {ways[t]} rolls give {t}, so the probability is {ways[t]} / {total} = {ways[t] / total:.4f}.", "", f"{ways[t]} of {total} rolls give {t}, probability {ways[t] / total:.4f}\n")
+
+
+def pr_binomial(R):
+    n, p = R.randint(3, 8), R.choice([0.1, 0.2, 0.25, 0.3, 0.5, 0.6])
+    q, out, chances = 1.0, "", []
+    for _ in range(n):
+        q *= 1 - p
+    for k in range(n + 1):
+        chances.append(q)
+        out += f"{k}: {q:.4f}\n"
+        q = q * (n - k) / (k + 1) * p / (1 - p)
+    top = chances.index(max(chances))
+    code = _put(r'''int main(void) {
+    const int n = @n@;
+    const double p = @p@;
+    double chance = 1;
+    for (int i = 0; i < n; i++) {
+        chance *= 1 - p;                            /* no success at all */
+    }
+    for (int k = 0; k <= n; k++) {
+        printf("%d: %.4f\n", k, chance);
+        chance = chance * (n - k) / (k + 1) * p / (1 - p);
+    }
+    return 0;
+}
+''', n=n, p=p)
+    return ([f"Print the binomial distribution for {n} tries with success probability {p}.", f"What is the chance of 0 to {n} successes in {n} tries if each succeeds with probability {p}?", "Compute binomial probabilities in C without factorials."], "stdio.h",
+            ["Compute the chance of no success.", "Print it.", "Turn the chance of k successes into the chance of k + 1 with one factor.", "Repeat up to n."], code,
+            f"No success in {n} tries has probability {1 - p:g}^{n} = {chances[0]:.4f}. Going from k to k + 1 multiplies by (n - k) / (k + 1) for the number of arrangements and by p / (1 - p) for one more success, so no large factorials appear. The most likely count is {top} with {chances[top]:.4f}, and all lines together add up to 1, apart from rounding.", "", out)
+
+
+def pr_bayes(R):
+    base, hit, false = R.choice([1, 2, 5, 10, 20]), R.choice([80, 90, 95, 99]), R.choice([1, 3, 5, 10])
+    b, h, f = base / 100, hit / 100, false / 100
+    both, wrong = b * h, (1 - b) * f
+    post = both / (both + wrong)
+    thing, sign = R.choice([("a lamp from the line is faulty", "the tester beeps"), ("a parcel is too heavy", "the scale lights up"), ("a storm comes", "the pressure drops"), ("a message is spam", "it has a certain word")])
+    code = _put(r'''int main(void) {
+    const double before = @b@, hit = @h@, false_alarm = @f@;
+    double both = before * hit;                     /* it is true, and the sign appears */
+    double wrong = (1 - before) * false_alarm;      /* it is not true, but the sign appears */
+    printf("sign appears: %.4f\n", both + wrong);
+    printf("true, given the sign: %.4f\n", both / (both + wrong));
+    return 0;
+}
+''', b=b, h=h, f=f)
+    return ([f"In {base}% of cases {thing}. Then {sign} in {hit}% of cases, otherwise in {false}%. How likely is it after the sign? Use Bayes' rule.", f"Apply Bayes' rule: prior {b}, hit rate {h}, false alarm rate {f}.", "Write Bayes' rule in C."], "stdio.h",
+            ["Multiply the starting probability by the hit rate.", "Multiply the opposite probability by the false alarm rate.", "Add both to get how often the sign appears.", "Divide the first product by the sum."], code,
+            f"The sign appears for two reasons: rightly in {both:.4f} of all cases and wrongly in {wrong:.4f}. Only the first share counts, so the probability rises from {b:g} to {both:.4f} / {both + wrong:.4f} = {post:.4f}." + (" It stays below one half although the test is good, because the event is rare and the many ordinary cases cause more false alarms than there are real hits." if post < 0.5 else " The sign therefore makes it more likely than not."),
+            "", f"sign appears: {both + wrong:.4f}\ntrue, given the sign: {post:.4f}\n")
+
+
+def pr_montecarlo(R):
+    seed, n = R.randint(1, 9999), R.choice([500, 1000, 2000, 5000])
+    s, hits = seed, 0
+    for _ in range(n):
+        s = (s * 1664525 + 1013904223) & 0xFFFFFFFF
+        x = (s >> 16) / 65536.0
+        s = (s * 1664525 + 1013904223) & 0xFFFFFFFF
+        y = (s >> 16) / 65536.0
+        hits += x * x + y * y < 1
+    code = _put(r'''unsigned state = @seed@;
+
+double random_share(void) {                         /* 0 up to, but not including, 1 */
+    state = state * 1664525u + 1013904223u;
+    return (state >> 16) / 65536.0;
+}
+
+int main(void) {
+    const int points = @n@;
+    int inside = 0;
+    for (int i = 0; i < points; i++) {
+        double x = random_share();
+        double y = random_share();
+        inside += x * x + y * y < 1;                /* inside the quarter circle? */
+    }
+    printf("%d of %d points inside\npi is about %.4f\n", inside, points, 4.0 * inside / points);
+    return 0;
+}
+''', seed=seed, n=n)
+    return ([f"Estimate pi with {n} random points and the seed {seed} (Monte Carlo).", f"Throw {n} random points into a square and estimate pi from the share inside a quarter circle, with the seed {seed}.", "Write a Monte Carlo estimate of pi in C."], "stdio.h",
+            ["Write a small random number generator with a fixed seed.", "Draw points in the unit square.", "Count those closer than 1 to the corner.", "Multiply the share by 4."], code,
+            f"A quarter circle of radius 1 covers pi / 4 of the unit square, so the share of random points inside it estimates pi / 4. {hits} of {n} points gives {4.0 * hits / n:.4f}, an error of {abs(4.0 * hits / n - math.pi):.4f}. The error falls slowly, with the square root of the number of points: ten times the accuracy needs a hundred times the points. The fixed seed makes every run the same.",
+            "", f"{hits} of {n} points inside\npi is about {4.0 * hits / n:.4f}\n")
+
+
+def pr_markov(R):
+    a, b, days = R.choice([0.6, 0.7, 0.8, 0.9]), R.choice([0.2, 0.3, 0.4, 0.5]), R.randint(3, 7)
+    up, down = R.choice([("sunny", "rainy"), ("free", "busy"), ("working", "broken"), ("open", "closed")])
+    p, out = 1.0, ""
+    for d in range(1, days + 1):
+        p = p * a + (1 - p) * b
+        out += f"day {d}: {up} {p:.4f}, {down} {1 - p:.4f}\n"
+    lim = b / (1 - a + b)
+    code = _put(r'''int main(void) {
+    const double stay = @a@, back = @b@;            /* @up@ stays @up@; @down@ turns @up@ */
+    double p = 1;                                   /* day 0 is @up@ */
+    for (int day = 1; day <= @days@; day++) {
+        p = p * stay + (1 - p) * back;
+        printf("day %d: @up@ %.4f, @down@ %.4f\n", day, p, 1 - p);
+    }
+    printf("long run: @up@ %.4f\n", back / (1 - stay + back));
+    return 0;
+}
+''', a=a, b=b, up=up, down=down, days=days)
+    return ([f"A Markov chain: {up} stays {up} with probability {a}, and {down} turns {up} with probability {b}. Start {up} and print {days} days.", f"Follow a two-state Markov chain ({up} and {down}) for {days} steps and print its long-run share. {up.capitalize()} stays with probability {a} and comes back with {b}.", "Simulate the probabilities of a two-state Markov chain in C."], "stdio.h",
+            [f"Start with probability 1 for {up}.", "Each day, add the ways to be in that state: staying and coming back.", "Print both probabilities.", "Compute the share that no longer changes."], code,
+            f"Tomorrow depends only on today, which is what makes this a Markov chain. The probability of {up} becomes p * {a} + (1 - p) * {b}, so after one day it is {a:.4f}. The start matters less every day: after {days} days the value is {p:.4f}, and the long-run share is {b} / (1 - {a} + {b}) = {lim:.4f}.",
+            "", out + f"long run: {up} {lim:.4f}\n")
+
+
+def pr_draw(R):
+    good, bad, k = R.randint(3, 9), R.randint(3, 9), R.randint(2, 5)
+    want = R.randint(1, min(good, k))
+    if k - want > bad:
+        return None
+    c = math.comb
+    ways, total = c(good, want) * c(bad, k - want), c(good + bad, k)
+    a, b = R.choice([("red", "blue"), ("green", "yellow"), ("long", "short"), ("new", "old")])
+    thing = R.choice(["marbles", "beads", "buttons", "cards"])
+    code = _put(r'''long choose(int n, int k) {
+    long ways = 1;
+    for (int i = 1; i <= k; i++) {
+        ways = ways * (n - k + i) / i;              /* always divides evenly */
+    }
+    return ways;
+}
+
+int main(void) {
+    long ways = choose(@good@, @want@) * choose(@bad@, @rest@), all = choose(@sum@, @k@);
+    printf("%ld of %ld draws, probability %.4f\n", ways, all, (double)ways / all);
+    return 0;
+}
+''', good=good, bad=bad, want=want, rest=k - want, sum=good + bad, k=k)
+    return ([f"A bag holds {good} {a} and {bad} {b} {thing}. What is the probability of exactly {want} {a} when drawing {k} without putting any back?", f"Draw {k} of {good + bad} {thing}, {good} of them {a}: compute the chance of exactly {want} {a}.", "Compute the probability of a draw without replacement in C."], "stdio.h",
+            ["Write choose() for the number of ways to pick k things.", f"Count the ways to pick {want} {a} and {k - want} {b}.", "Divide by the ways to pick any of them."], code,
+            f"There are {c(good, want)} ways to choose {want} of the {good} {a} {thing} and {c(bad, k - want)} ways to choose {k - want} of the {bad} {b}, so {ways} draws fit. All draws of {k} from {good + bad} number {total}, which gives {ways / total:.4f}. The order of drawing does not matter, so combinations are the right count.", "", f"{ways} of {total} draws, probability {ways / total:.4f}\n")
+
+
+def pr_expect(R):
+    k = R.randint(3, 5)
+    w = [R.randint(1, 6) for _ in range(k)]
+    v = sorted(R.sample(range(-10, 31), k))
+    s, t = sum(w), sum(a * b for a, b in zip(v, w))
+    e, var = t / s, 0.0
+    for a, b in zip(v, w):
+        var += b * (a - e) * (a - e) / s
+    if abs(e) < 0.005:
+        return None
+    code = _put(r'''int main(void) {
+    const int value[] = {@v@}, weight[] = {@w@};
+    int n = sizeof value / sizeof value[0], all = 0, sum = 0;
+    for (int i = 0; i < n; i++) {
+        all += weight[i];
+        sum += value[i] * weight[i];
+    }
+    double mean = (double)sum / all, variance = 0;
+    for (int i = 0; i < n; i++) {
+        variance += weight[i] * (value[i] - mean) * (value[i] - mean) / all;
+    }
+    printf("expected value %.3f\nvariance %.3f\n", mean, variance);
+    return 0;
+}
+''', v=_js(v), w=_js(w))
+    return ([f"A wheel shows the points {_js(v)} on {_js(w)} equal fields. Compute the expected points per spin and the variance.", f"Find the expected value and the variance of {_js(v)} with weights {_js(w)}.", "Compute the expected value of a random variable in C."], "stdio.h",
+            ["Add up the weights.", "Add up every value times its weight and divide by the total weight.", "Average the squared distances from that value with the same weights."], code,
+            f"There are {s} equal fields, so a value with weight w comes up with probability w / {s}. The weighted sum is {t}, and dividing by {s} gives the expected value {e:.3f}, the average over very many spins. The variance {var:.3f} says how far single spins scatter around it.", "", f"expected value {e:.3f}\nvariance {var:.3f}\n")
+
+
+def pr_poisson(R):
+    lam, k = R.choice([0.5, 1.5, 2.0, 2.5, 3.0, 4.0]), R.randint(4, 7)
+    p, s, out, ps = math.exp(-lam), 0.0, "", []
+    for i in range(k + 1):
+        s += p
+        ps.append(p)
+        out += f"{i}: {p:.4f}\n"
+        p *= lam / (i + 1)
+    what = R.choice(["calls per hour", "buses per hour", "typing errors per page", "raindrops per tile"])
+    code = _put(r'''int main(void) {
+    const double rate = @lam@;                      /* the average count */
+    double chance = exp(-rate), sum = 0;
+    for (int k = 0; k <= @k@; k++) {
+        printf("%d: %.4f\n", k, chance);
+        sum += chance;
+        chance *= rate / (k + 1);
+    }
+    printf("more than @k@: %.4f\n", 1 - sum);
+    return 0;
+}
+''', lam=lam, k=k)
+    return ([f"On average there are {lam} {what}. Print the Poisson probabilities of 0 to {k} and of more.", f"Print Poisson probabilities for the rate {lam} up to {k}.", "Compute the Poisson distribution in C."], "stdio.h math.h",
+            ["Start with exp(-rate) for a count of 0.", "Multiply by rate / (k + 1) to reach the next count.", "Add up what was printed and subtract it from 1."], code,
+            f"The Poisson distribution describes how often independent events happen when only their average is known. No event has probability exp(-{lam}) = {ps[0]:.4f}, and each next line follows by multiplying with {lam} / (k + 1). What remains after {k} is {1 - s:.4f}.", "", out + f"more than {k}: {1 - s:.4f}\n")
+
+
+STATS_KINDS = [(st_middle, 6), (st_spread, 6), (st_histogram, 4), (st_correlation, 5), (st_line, 5), (st_quartiles, 4), (st_zscore, 4), (st_running, 3), (st_interval, 3),
+               (pr_dice, 3), (pr_binomial, 1), (pr_bayes, 4), (pr_montecarlo, 4), (pr_markov, 4), (pr_draw, 4), (pr_expect, 4), (pr_poisson, 1)]
+
+STATS_QA = [   # (wordings, the last one kept for the test; answer; entries for ask_wordings())
+    (["What is the difference between mean, median and mode?", "When is the median better than the mean?", "Which average should I use when one value is extreme?"],
+     "The mean is the sum divided by the count, the median is the middle of the sorted values, and the mode is the value that appears most often. One extreme value pulls the mean toward it but hardly moves the median. For 1, 2, 2, 3 and 92 the mean is 20, while the median and the mode are both 2.",
+     "@N the median of an array @D the mean ~ the median @V find the median of an array // find the mode of an array"),
+    (["What is variance?", "What does the standard deviation tell me?", "How do variance and standard deviation belong together?"],
+     "Variance is the average squared distance of the values from their mean, and the standard deviation is its square root. The deviation has the same unit as the data, so it is easier to read. For 2, 4 and 6 the mean is 4, the variance is (4 + 0 + 4) / 3 = 2.67 and the standard deviation is 1.63.",
+     "@N variance // standard deviation @D variance ~ standard deviation @V compute the standard deviation of an array"),
+    (["Why is a sample variance divided by n - 1?", "When do I divide by n and when by n - 1?", "What is the n - 1 in the variance for?"],
+     "Divide by n when the data is the whole population, and by n - 1 when it is a sample used to judge a larger group. A sample lies closer to its own mean than to the true mean, so its squared distances come out a little too small. Dividing by n - 1 corrects this on average.",
+     "@D population variance ~ sample variance @V compute the variance of a sample"),
+    (["What does a correlation of -1 mean?", "How do I read a correlation coefficient?", "Does correlation prove that one thing causes another?"],
+     "The correlation coefficient lies between -1 and 1. Near 1 the two values rise together, near -1 one falls while the other rises, and near 0 there is no straight-line relation. It does not prove a cause: both values may depend on a third one, and a curved relation can have a correlation of 0.",
+     "@N a correlation coefficient // covariance @D covariance ~ correlation @V compute the correlation of two arrays"),
+    (["What is Bayes' rule?", "Why can a good test still give mostly false alarms?", "How does new evidence change a probability?"],
+     "Bayes' rule updates a probability after a sign appears: multiply the starting probability by the chance of the sign if it is true, then divide by the overall chance of the sign. When the event is rare, false alarms from the many ordinary cases can outnumber the real hits, even with a good test.",
+     "@N Bayes' rule // a prior probability @V apply Bayes' rule in C"),
+    (["What is a Monte Carlo method?", "How can random numbers compute an area?", "Why does a simulation with random numbers need so many tries?"],
+     "A Monte Carlo method answers a question by trying many random cases and counting. The share of random points that fall inside a shape, for example, estimates its area. The error shrinks only with the square root of the number of tries, so 100 times as many tries give about 10 times the accuracy.",
+     "@N a Monte Carlo method @V estimate pi with random points // estimate a probability by simulation"),
+    (["What is an expected value?", "Can an expected value be impossible as a single result?", "What does the expected value of a die mean?"],
+     "The expected value is the average result over very many tries: add up each value times its probability. A fair six-sided die has the expected value 3.5, although no single roll shows 3.5. It says nothing about one try, and the variance tells how far single results scatter around it.",
+     "@N an expected value // a random variable @V compute an expected value in C"),
+    (["What is a binomial distribution?", "How likely are exactly k successes in n tries?", "Which distribution counts successes in a fixed number of tries?"],
+     "The binomial distribution gives the probability of k successes in n independent tries that all succeed with probability p. It is C(n, k) * p^k * (1 - p)^(n - k), where C(n, k) counts the possible orders. With 3 fair coin flips, exactly 2 heads has probability 3 * 0.25 * 0.5 = 0.375.",
+     "@N a binomial distribution @D a binomial distribution ~ a Poisson distribution @V compute binomial probabilities"),
+    (["What is a Markov chain?", "What makes a random process a Markov chain?", "What is the long-run share of a Markov chain?"],
+     "A Markov chain moves between states, and the next state depends only on the current one, not on the path before it. A table holds the probability of each move. After many steps the shares of the states often settle to fixed values that no longer depend on the start.",
+     "@N a Markov chain // a transition matrix @A a Markov chain @V simulate a Markov chain in C"),
+    (["What is a histogram?", "How do I choose the bins of a histogram?", "How do I draw a histogram in a terminal?"],
+     "A histogram splits the range of the data into bins of equal width and shows how many values fall into each. In C, dividing a value by the bin width gives the number of its bin. Wide bins hide details and narrow bins look noisy, so it helps to try a few widths.",
+     "@N a histogram @V draw a histogram in C // count values per range"),
+    (["What is a percentile?", "What are quartiles?", "How do I find outliers with quartiles?"],
+     "A percentile is the value below which a given share of the sorted data lies. The quartiles are the 25th, 50th and 75th percentiles, and the middle one is the median. A common rule calls a value an outlier when it lies more than 1.5 times the distance between the outer quartiles outside them.",
+     "@N a percentile // the interquartile range @V compute a percentile in C // find outliers in an array"),
+]
+
+
+def make_stats(seed, tests, taken):
+    """Statistics and probability: (documents, test items, checks to run)."""
+    return make_area(seed, 401, "stats", STATS_KINDS, STATS_QA, 2600, 110, 14, tests, taken)
+
+
+# ----------------------------------------------------------------------------- numerical analysis and calculus
+# Written for this dataset with made-up functions and numbers. Python repeats every calculation, so the output is known.
+def _npoly(c, var="x"):
+    """'2x^2 - 3x + 1' from the coefficients, highest power first."""
+    out, n = "", len(c) - 1
+    for i, v in enumerate(c):
+        p = n - i
+        if v == 0:
+            continue
+        body = ("" if abs(v) == 1 and p else str(abs(v))) + (var if p else "") + (f"^{p}" if p > 1 else "")
+        out += (" - " if v < 0 else " + ") + body if out else ("-" if v < 0 else "") + body
+    return out or "0"
+
+
+def _horner(c, var="x"):
+    """C source for the polynomial, nested so that no pow() is needed."""
+    s = str(c[0])
+    for v in c[1:]:
+        s = f"({s}) * {var} {'-' if v < 0 else '+'} {abs(v)}" if not s.lstrip("-").isdigit() else f"{s} * {var} {'-' if v < 0 else '+'} {abs(v)}"
+    return s
+
+
+def _peval(c, x):
+    v = c[0]
+    for k in c[1:]:
+        v = v * x + k
+    return v
+
+
+NU_FUNCS = [("exp(-x)", "exp(-x)", lambda x: math.exp(-x), lambda a, b: math.exp(-a) - math.exp(-b)), ("sin(x)", "sin(x)", math.sin, lambda a, b: math.cos(a) - math.cos(b)),
+            ("1 / (1 + x)", "1 / (1 + x)", lambda x: 1 / (1 + x), lambda a, b: math.log(1 + b) - math.log(1 + a)), ("sqrt(x + 1)", "sqrt(x + 1)", lambda x: math.sqrt(x + 1), lambda a, b: (2 * (b + 1) ** 1.5 - 2 * (a + 1) ** 1.5) / 3)]
+
+
+def nu_rules(R):
+    n, a = R.choice([6, 6, 12, 18]), R.randint(0, 2)
+    b = a + R.randint(1, 4)
+    if R.random() < 0.6:
+        c = [R.choice([-3, -2, -1, 1, 2, 3])] + [R.randint(-5, 6) for _ in range(R.choice([2, 3, 4]))]
+        name, src, f = _npoly(c), _horner(c), lambda x: _peval(c, x)
+        m = len(c)
+        exact = sum(v * (b ** (m - i) - a ** (m - i)) / (m - i) for i, v in enumerate(c))
+        fact = "Both Simpson rules are exact for polynomials up to degree 3, " + ("so they match the exact value here." if m <= 4 else "but this one has degree 4, so a small error remains.")
+    else:
+        name, src, f, F = R.choice(NU_FUNCS)
+        exact = F(a, b)
+        fact = "The function is not a polynomial, so every rule leaves an error, and Simpson's rules are far closer than the straight lines."
+    h = (b - a) / n
+    e = f(a) + f(b)
+    t, s3, s8 = e, e, e
+    for i in range(1, n):
+        y = f(a + i * h)
+        t += 2 * y
+        s3 += (4 if i % 2 else 2) * y
+        s8 += (3 if i % 3 else 2) * y
+    t, s3, s8 = t * h / 2, s3 * h / 3, s8 * 3 * h / 8
+    if min(abs(v) for v in (t, s3, s8, exact)) < 0.01:
+        return None
+    code = _put(r'''double f(double x) {
+    return @src@;
+}
+
+int main(void) {
+    const double a = @a@, b = @b@;
+    const int n = @n@;                              /* must be a multiple of 6 for all three rules */
+    double h = (b - a) / n, ends = f(a) + f(b);
+    double lines = ends, third = ends, eighth = ends;
+    for (int i = 1; i < n; i++) {
+        double y = f(a + i * h);
+        lines += 2 * y;
+        third += (i % 2 ? 4 : 2) * y;               /* weights 1 4 2 4 ... 4 1 */
+        eighth += (i % 3 ? 3 : 2) * y;              /* weights 1 3 3 2 3 3 ... 1 */
+    }
+    printf("trapezoid:   %.6f\n", lines * h / 2);
+    printf("Simpson 1/3: %.6f\n", third * h / 3);
+    printf("Simpson 3/8: %.6f\n", eighth * 3 * h / 8);
+    return 0;
+}
+''', src=src, a=a, b=b, n=n)
+    return ([f"Integrate {name} from {a} to {b} with the trapezoid rule, Simpson's 1/3 rule and Simpson's 3/8 rule, using {n} intervals.", f"Compare Simpson's 1/3 and 3/8 rules on the integral of {name} from {a} to {b}.", "Write Simpson's 1/3 rule in C.", "Write Simpson's 3/8 rule in C and compare it with the trapezoid rule."], "stdio.h math.h" if "(" in src and any(w in src for w in ("exp", "sin", "sqrt")) else "stdio.h",
+            [f"Cut the range into {n} equal parts.", "Give every point its weight: 2 for the trapezoid rule, 4 and 2 for the 1/3 rule, 3, 3 and 2 for the 3/8 rule.", "Add up the weighted heights.", "Multiply by h / 2, h / 3 and 3h / 8."], code,
+            f"The trapezoid rule joins the points with straight lines, the 1/3 rule lays a parabola through every 3 points, and the 3/8 rule lays a cubic through every 4. That is why the 1/3 rule needs an even number of intervals and the 3/8 rule a multiple of 3. The step is {h:.4f}, and the exact integral is {exact:.6f}. {fact}",
+            "", f"trapezoid:   {t:.6f}\nSimpson 1/3: {s3:.6f}\nSimpson 3/8: {s8:.6f}\n")
+
+
+def _nu_points(R, equal):
+    n = R.randint(3, 5)
+    c = [R.choice([-2, -1, 1, 2])] + [R.randint(-5, 6) for _ in range(R.randint(1, n - 1))]
+    if equal:
+        x0, h = R.randint(0, 4), R.choice([1, 2])
+        x = [x0 + i * h for i in range(n)]
+    else:
+        x = sorted(R.sample(range(-3, 10), n))
+    return c, x, [_peval(c, v) for v in x]
+
+
+def nu_divided(R):
+    c, x, y = _nu_points(R, False)
+    n = len(x)
+    q = R.randint(x[0], x[-1] - 1) + 0.5
+    d = [float(v) for v in y]
+    for k in range(1, n):
+        for i in range(n - 1, k - 1, -1):
+            d[i] = (d[i] - d[i - 1]) / (x[i] - x[i - k])
+    v = d[n - 1]
+    for i in range(n - 2, -1, -1):
+        v = v * (q - x[i]) + d[i]
+    d = [0.0 if abs(t) < 1e-9 else t for t in d]
+    if abs(v) < 0.001:
+        return None
+    pts = ", ".join(f"({a}, {b})" for a, b in zip(x, y))
+    code = _put(r'''#define N @n@
+
+int main(void) {
+    const double x[N] = {@x@};
+    double d[N] = {@y@};                            /* starts as the y values */
+    for (int order = 1; order < N; order++) {
+        for (int i = N - 1; i >= order; i--) {      /* from the end, so older entries stay usable */
+            d[i] = (d[i] - d[i - 1]) / (x[i] - x[i - order]);
+        }
+    }
+    for (int i = 0; i < N; i++) {
+        printf("c%d = %.4f\n", i, fabs(d[i]) < 1e-9 ? 0.0 : d[i]);
+    }
+    double value = d[N - 1];
+    for (int i = N - 2; i >= 0; i--) {
+        value = value * (@q@ - x[i]) + d[i];
+    }
+    printf("p(@q@) = %.4f\n", value);
+    return 0;
+}
+''', n=n, x=_js(x), y=_js(y), q=q)
+    return ([f"Interpolate the points {pts} with Newton's divided differences and evaluate at x = {q}.", f"Build Newton's divided difference polynomial through {pts}.", "Write Newton's general interpolation formula in C for points with unequal spacing.", "Compute a table of divided differences in C."], "stdio.h math.h",
+            ["Start with the y values.", "Replace them order by order with differences divided by the distance in x.", "The entries that remain are the coefficients of Newton's form.", f"Evaluate it at {q} from the inside out."], code,
+            f"Newton's form is c0 + c1(x - x0) + c2(x - x0)(x - x1) and so on, and it works for any spacing of the points. The first coefficient is the first y value, {y[0]}, and the second is the slope ({y[1]} - {y[0]}) / ({x[1]} - {x[0]}) = {(y[1] - y[0]) / (x[1] - x[0]):.4f}. A new point only adds one more term, so the old coefficients stay valid. At {q} the polynomial gives {v:.4f}.",
+            "", "".join(f"c{i} = {t:.4f}\n" for i, t in enumerate(d)) + f"p({q}) = {v:.4f}\n")
+
+
+def nu_forward(R):
+    c, x, y = _nu_points(R, True)
+    n, h = len(x), x[1] - x[0]
+    q = R.randint(x[0], x[-1] - 1) + 0.5
+    t, rows = list(y), [list(y)]
+    for k in range(1, n):
+        t = [b - a for a, b in zip(t, t[1:])]
+        rows.append(t)
+    s, term, v = (q - x[0]) / h, 1.0, 0.0
+    for k in range(n):
+        v += term * rows[k][0]
+        term = term * (s - k) / (k + 1)
+    if abs(v) < 0.001:
+        return None
+    code = _put(r'''#define N @n@
+
+int main(void) {
+    const double start = @x0@, h = @h@, at = @q@;
+    int d[N] = {@y@};                               /* values at start, start + h, ... */
+    double s = (at - start) / h, term = 1, sum = 0;
+    for (int order = 0; order < N; order++) {
+        for (int i = 0; i < N - order; i++) {
+            printf("%d%s", d[i], i < N - order - 1 ? " " : "\n");
+        }
+        sum += term * d[0];                         /* the first entry of each row is used */
+        term = term * (s - order) / (order + 1);
+        for (int i = 0; i + 1 < N - order; i++) {
+            d[i] = d[i + 1] - d[i];
+        }
+    }
+    printf("f(%g) = %.4f\n", at, sum);
+    return 0;
+}
+''', n=n, x0=x[0], h=h, q=q, y=_js(y))
+    return ([f"Values {_js(y)} are given at x = {_js(x)}. Print the forward differences and interpolate at {q} with Newton's forward formula.", f"Use Newton's forward difference interpolation on {_js(y)} (x from {x[0]}, step {h}) at x = {q}.", "Write Newton's forward interpolation for equally spaced points in C."], "stdio.h",
+            ["Compute s, the distance from the start in steps.", "Print the row of differences and use its first entry.", "Multiply the running term by (s - k) / (k + 1).", "Replace the row by the differences of its neighbors."], code,
+            f"With equal spacing no division by distances is needed, only differences of neighbors. Here s = ({q} - {x[0]}) / {h} = {s:g}, and the first entries {_js(r[0] for r in rows)} are weighted with 1, s, s(s - 1) / 2 and so on. The sum is {v:.4f}. For points with unequal spacing, divided differences are the right tool.",
+            "", "".join(_js(r, " ") + "\n" for r in rows) + f"f({q:g}) = {v:.4f}\n")
+
+
+def nu_lagrange(R):
+    c, x, y = _nu_points(R, False)
+    n, q = len(x), R.randint(x[0], x[-1] - 1) + 0.5
+    v, w = 0.0, []
+    for i in range(n):
+        b = 1.0
+        for k in range(n):
+            if k != i:
+                b = b * (q - x[k]) / (x[i] - x[k])
+        w.append(b)
+        v += y[i] * b
+    if abs(v) < 0.001:
+        return None
+    pts = ", ".join(f"({a}, {b})" for a, b in zip(x, y))
+    code = _put(r'''#define N @n@
+
+int main(void) {
+    const double x[N] = {@x@}, y[N] = {@y@}, at = @q@;
+    double sum = 0;
+    for (int i = 0; i < N; i++) {
+        double weight = 1;                          /* 1 at x[i] and 0 at all other points */
+        for (int k = 0; k < N; k++) {
+            if (k != i) {
+                weight = weight * (at - x[k]) / (x[i] - x[k]);
+            }
+        }
+        printf("weight of y%d: %.4f\n", i, weight);
+        sum += weight * y[i];
+    }
+    printf("p(%g) = %.4f\n", at, sum);
+    return 0;
+}
+''', n=n, x=_js(x), y=_js(y), q=q)
+    return ([f"Interpolate the points {pts} with the Lagrange formula at x = {q}.", f"Use Lagrange interpolation through {pts} to estimate the value at {q}.", "Write Lagrange interpolation in C."], "stdio.h",
+            ["Compute one weight for every point.", "Build it as a product over all other points.", "Add up weight times y."], code,
+            f"Each weight is built so that it is 1 at its own point and 0 at all others, so the sum passes through every point. At {q} the weights are {_jf(w, 4)}, and they always add up to 1. The result is {v:.4f}, the same value that Newton's form gives, because only one polynomial of this degree fits the points.",
+            "", "".join(f"weight of y{i}: {b:.4f}\n" for i, b in enumerate(w)) + f"p({q:g}) = {v:.4f}\n")
+
+
+def nu_slope(R):
+    c = [R.choice([-2, -1, 1, 2, 3]), R.randint(-4, 5), R.randint(-6, 6), R.randint(-9, 9)]
+    x = R.randint(-2, 3)
+    d = [3 * c[0], 2 * c[1], c[2]]
+    exact, f = _peval(d, x), lambda v: _peval(c, v)
+    if exact == 0:
+        return None
+    out, res = "", []
+    for h in (0.1, 0.01, 0.001):
+        a, b = (f(x + h) - f(x)) / h, (f(x + h) - f(x - h)) / (2 * h)
+        res.append((a, b))
+        out += f"h = {h:g}: forward {a:.5f}, central {b:.5f}\n"
+    code = _put(r'''double f(double x) {
+    return @src@;
+}
+
+int main(void) {
+    const double x = @x@;
+    for (double h = 0.1; h > 0.0005; h /= 10) {
+        double forward = (f(x + h) - f(x)) / h;
+        double central = (f(x + h) - f(x - h)) / (2 * h);
+        printf("h = %g: forward %.5f, central %.5f\n", h, forward, central);
+    }
+    printf("exact %d\n", @e@);
+    return 0;
+}
+''', src=_horner(c), x=x, e=exact)
+    return ([f"Estimate the derivative of {_npoly(c)} at x = {x} with forward and central differences for h = 0.1, 0.01 and 0.001.", f"Compare numerical derivatives of {_npoly(c)} at {x} with the exact slope.", "Compute a derivative numerically in C."], "stdio.h",
+            ["Take a small step h.", "Divide the change of f by the step for the forward difference.", "Step to both sides for the central difference.", "Repeat with smaller steps."], code,
+            f"The derivative is {_npoly(d)}, which is {exact} at x = {x}. The forward difference looks only ahead, so its error shrinks in step with h: {abs(res[0][0] - exact):.5f} for h = 0.1 and {abs(res[1][0] - exact):.5f} for h = 0.01. The central difference looks to both sides, most of the error cancels, and it shrinks with the square of h. A much smaller h would make both worse again, because rounding errors are divided by h.",
+            "", out + f"exact {exact}\n")
+
+
+def nu_polycalc(R):
+    c = [R.choice([1, 2, 3, 4, 5, -1, -2])] + [R.randint(-9, 9) for _ in range(R.randint(1, 4))]
+    n, x = len(c) - 1, R.randint(-3, 4)
+    d = [v * (n - i) for i, v in enumerate(c[:-1])]
+    b = R.randint(1, 4)
+    area = 0.0
+    for i, v in enumerate(c):
+        area += v * float(b) ** (n - i + 1) / (n - i + 1)
+    if abs(area) < 0.001:
+        return None
+    code = _put(r'''#define DEGREE @n@
+
+double value(const double *c, int degree, double x) {   /* Horner's scheme, highest power first */
+    double sum = 0;
+    for (int i = 0; i <= degree; i++) {
+        sum = sum * x + c[i];
+    }
+    return sum;
+}
+
+int main(void) {
+    const double c[DEGREE + 1] = {@c@};             /* @p@ */
+    double slope[DEGREE], area[DEGREE + 2];
+    for (int i = 0; i < DEGREE; i++) {
+        slope[i] = c[i] * (DEGREE - i);             /* the power comes down as a factor */
+    }
+    for (int i = 0; i <= DEGREE; i++) {
+        area[i] = c[i] / (DEGREE - i + 1);          /* divide by the new power */
+    }
+    area[DEGREE + 1] = 0;                           /* the constant can be chosen freely */
+    printf("derivative:");
+    for (int i = 0; i < DEGREE; i++) {
+        printf(" %g", slope[i]);
+    }
+    printf("\nslope at @x@: %g\n", value(slope, DEGREE - 1, @x@));
+    printf("integral from 0 to @b@: %.4f\n", value(area, DEGREE + 1, @b@));
+    return 0;
+}
+''', n=n, c=_js(c), p=_npoly(c), x=x, b=b)
+    return ([f"Differentiate {_npoly(c)}, print its slope at x = {x}, and integrate it from 0 to {b}.", f"Compute the derivative and the integral of the polynomial with the coefficients {_js(c)}.", "Differentiate and integrate a polynomial stored as an array in C."], "stdio.h",
+            ["Store the coefficients with the highest power first.", "Multiply each one by its power for the derivative.", "Divide each one by its power plus 1 for the integral.", "Evaluate both with Horner's scheme."], code,
+            f"A term a * x^n turns into a * n * x^(n - 1) when differentiated, so the constant disappears and the derivative is {_npoly(d)}. At x = {x} its value is {_peval(d, x)}. Integrating goes the other way and gives {area:.4f} between 0 and {b}. These rules are exact, so no small step h is needed.",
+            "", f"derivative:{''.join(f' {v}' for v in d)}\nslope at {x}: {_peval(d, x)}\nintegral from 0 to {b}: {area:.4f}\n")
+
+
+def nu_taylor(R):
+    kind, x, n = R.choice(["exp", "sin", "cos"]), R.choice([0.5, 1.0, 1.5, 2.0, -1.0, 0.25, 0.75, 1.25]), R.randint(4, 7)
+    t, s, out = (x if kind == "sin" else 1.0), 0.0, ""
+    for k in range(n):
+        s += t
+        out += f"{k + 1} terms: {s:.6f}\n"
+        t = t * x / (k + 1) if kind == "exp" else -t * x * x / ((2 * k + 2) * (2 * k + 3) if kind == "sin" else (2 * k + 1) * (2 * k + 2))
+    real = getattr(math, kind)(x)
+    nxt = {"exp": "term * x / (k + 1)", "sin": "-term * x * x / ((2 * k + 2) * (2 * k + 3))", "cos": "-term * x * x / ((2 * k + 1) * (2 * k + 2))"}[kind]
+    code = _put(r'''int main(void) {
+    const double x = @x@;
+    double term = @first@, sum = 0;
+    for (int k = 0; k < @n@; k++) {
+        sum += term;
+        printf("%d terms: %.6f\n", k + 1, sum);
+        term = @next@;                              /* the next term from this one */
+    }
+    printf("@kind@() gives %.6f\n", @kind@(x));
+    return 0;
+}
+''', x=x, first="x" if kind == "sin" else "1", n=n, next=nxt, kind=kind)
+    return ([f"Approximate {kind}({x:g}) with {n} terms of its Taylor series and compare with {kind}().", f"Print the partial sums of the Taylor series of {kind} at {x:g}.", f"Compute {kind} with a Taylor series in C."], "stdio.h math.h",
+            ["Start with the first term.", "Add it to the sum and print the sum.", "Get the next term by multiplying the current one.", "Compare with the library function."], code,
+            f"A Taylor series rebuilds a function from its derivatives at 0. Each term follows from the one before by one multiplication and one division, so neither powers nor factorials are computed on their own. After {n} terms the sum is {s:.6f}, and the library gives {real:.6f}, a difference of {abs(s - real):.6f}. The series converges faster the closer x is to 0.",
+            "", out + f"{kind}() gives {real:.6f}\n")
+
+
+def nu_ode(R):
+    a, b, y0, h, n = R.choice([-2.0, -1.0, -0.5, 0.5, 1.0]), R.choice([0, 1, 2, 3]), R.randint(1, 5), R.choice([0.1, 0.2, 0.25]), R.randint(3, 6)
+    f = lambda x, y: a * y + b * x
+    e, r, x, out = float(y0), float(y0), 0.0, ""
+    for i in range(n):
+        e += h * f(x, e)
+        k1 = f(x, r)
+        k2 = f(x + h / 2, r + h / 2 * k1)
+        k3 = f(x + h / 2, r + h / 2 * k2)
+        k4 = f(x + h, r + h * k3)
+        r += h * (k1 + 2 * k2 + 2 * k3 + k4) / 6
+        x = (i + 1) * h
+        out += f"x = {x:.2f}: Euler {e:.5f}, Runge-Kutta {r:.5f}\n"
+    exact = (y0 + b / (a * a)) * math.exp(a * x) - b * x / a - b / (a * a)
+    out += f"exact: {exact:.5f}\n"
+    if min(abs(e), abs(r), abs(exact)) < 0.001:
+        return None
+    eq = f"y' = {'-' if a == -1 else '' if a == 1 else f'{a:g}'}y" + (f" + {b}x" if b else "")
+    code = _put(r'''double slope(double x, double y) {
+    return @a@ * y + @b@ * x;
+}
+
+int main(void) {
+    const double h = @h@;
+    double x = 0, euler = @y0@, rk = @y0@;
+    for (int i = 1; i <= @n@; i++) {
+        euler += h * slope(x, euler);               /* one slope per step */
+        double k1 = slope(x, rk);                   /* four slopes per step */
+        double k2 = slope(x + h / 2, rk + h / 2 * k1);
+        double k3 = slope(x + h / 2, rk + h / 2 * k2);
+        double k4 = slope(x + h, rk + h * k3);
+        rk += h * (k1 + 2 * k2 + 2 * k3 + k4) / 6;
+        x = i * h;
+        printf("x = %.2f: Euler %.5f, Runge-Kutta %.5f\n", x, euler, rk);
+    }
+    printf("exact: %.5f\n", @exact@);
+    return 0;
+}
+''', a=a, b=b, h=h, y0=y0, n=n, exact=f"({y0} + {b} / ({a} * {a})) * exp({a} * x) - {b} * x / {a} - {b} / ({a} * {a})")
+    return ([f"Solve {eq} with y(0) = {y0} for {n} steps of {h} by Euler's method and by the fourth-order Runge-Kutta method.", f"Compare Euler and Runge-Kutta on the differential equation {eq}, y(0) = {y0}, step {h}.", "Write a fourth-order Runge-Kutta solver in C.", "Solve a differential equation with Euler's method in C."], "stdio.h math.h",
+            ["Write the equation as a slope function.", "Step forward with one slope for Euler.", "Average four slopes for Runge-Kutta, the middle ones counted twice.", "Compare both with the exact solution."], code,
+            f"Euler follows the slope at the start of each step, so it drifts away from the curve, here by {abs(e - exact):.5f} at x = {x:g}. Runge-Kutta also tries the slope in the middle and at the end, and its error is only {abs(r - exact):.5f}. It needs four evaluations per step, but halving the step makes its total error about 16 times smaller, while Euler's error is only halved.", "", out)
+
+
+def _quad2(R):
+    """f(x, y) = a x^2 + b x y + c y^2 + d x + e y."""
+    return R.choice([1, 2, 3, 4, -1, -2]), R.randint(-3, 3), R.choice([1, 2, 3, 4, -1, -2]), R.randint(-8, 8), R.randint(-8, 8)
+
+
+def _quad2_text(q):
+    out = ""
+    for v, t in zip(q, ("x^2", "xy", "y^2", "x", "y")):
+        if v:
+            body = ("" if abs(v) == 1 else str(abs(v))) + t
+            out += (" - " if v < 0 else " + ") + body if out else ("-" if v < 0 else "") + body
+    return out
+
+
+def _quad2_c(q):
+    return " ".join((("- " if v < 0 else "+ ") if i else ("-" if v < 0 else "")) + f"{abs(v)} * {t}" for i, (v, t) in enumerate((v, t) for v, t in zip(q, ("x * x", "x * y", "y * y", "x", "y")) if v))
+
+
+def nu_gradient(R):
+    q = _quad2(R)
+    a, b, c, d, e = q
+    x, y = R.randint(-3, 4), R.randint(-3, 4)
+    gx, gy = 2 * a * x + b * y + d, b * x + 2 * c * y + e
+    if gx == 0 or gy == 0:
+        return None
+    size = math.sqrt(gx * gx + gy * gy)
+    code = _put(r'''double f(double x, double y) {
+    return @src@;
+}
+
+int main(void) {
+    const double x = @x@, y = @y@, h = 1e-4;
+    double dx = (f(x + h, y) - f(x - h, y)) / (2 * h);  /* y stays fixed */
+    double dy = (f(x, y + h) - f(x, y - h)) / (2 * h);  /* x stays fixed */
+    printf("df/dx = %.3f\ndf/dy = %.3f\n", dx, dy);
+    printf("steepest slope %.3f\n", sqrt(dx * dx + dy * dy));
+    return 0;
+}
+''', src=_quad2_c(q), x=x, y=y)
+    return ([f"Compute the partial derivatives of f(x, y) = {_quad2_text(q)} at ({x}, {y}) numerically, and the steepest slope.", f"Find the gradient of {_quad2_text(q)} at the point ({x}, {y}).", "Compute a gradient with central differences in C.", "Estimate partial derivatives numerically in C."], "stdio.h math.h",
+            ["Change only x by a small step for the first partial derivative.", "Change only y for the second.", "Combine both into the length of the gradient."], code,
+            f"A partial derivative treats the other variable as a constant. By hand, df/dx = {_quad2_text((0, 0, 0, 2 * a, b)) or '0'}{' + ' if d > 0 else ' - ' if d < 0 else ''}{abs(d) if d else ''}, which is {gx} at ({x}, {y}), and df/dy is {gy}. Together they form the gradient ({gx}, {gy}), which points in the direction of the steepest rise. Its length {size:.3f} is the slope in that direction, and gradient descent walks the opposite way.",
+            "", f"df/dx = {gx:.3f}\ndf/dy = {gy:.3f}\nsteepest slope {size:.3f}\n")
+
+
+def nu_hessian(R):
+    q = _quad2(R)
+    a, b, c, d, e = q
+    det = 4 * a * c - b * b
+    if det == 0:
+        return None
+    x, y = (b * e - 2 * c * d) / det, (b * d - 2 * a * e) / det
+    if any(abs(v) < 0.005 for v in (x, y)):
+        return None
+    kind = "saddle point" if det < 0 else "minimum" if a > 0 else "maximum"
+    code = _put(r'''int main(void) {
+    const double fxx = @xx@, fxy = @xy@, fyy = @yy@;    /* second derivatives: the Hessian */
+    const double d = @d@, e = @e@;                      /* the gradient at (0, 0) */
+    double det = fxx * fyy - fxy * fxy;
+    double x = (fxy * e - fyy * d) / det;           /* where both slopes are 0 */
+    double y = (fxy * d - fxx * e) / det;
+    printf("flat point (%.3f, %.3f)\ndeterminant %.0f\n", x, y, det);
+    puts(det < 0 ? "saddle point" : fxx > 0 ? "minimum" : "maximum");
+    return 0;
+}
+''', xx=2 * a, xy=b, yy=2 * c, d=d, e=e)
+    return ([f"Find the critical point of f(x, y) = {_quad2_text(q)} and classify it with the Hessian.", f"Is the flat point of {_quad2_text(q)} a minimum, a maximum or a saddle point?", "Use the Hessian matrix to classify a critical point in C."], "stdio.h",
+            ["Write down the second derivatives.", "Solve the two equations gradient = 0.", "Compute the determinant of the Hessian.", "Read off the kind of point from its sign and from fxx."], code,
+            f"The Hessian holds the second derivatives {2 * a}, {b} and {2 * c}, and its determinant is {2 * a} * {2 * c} - {b} * {b} = {det}. " + ("A negative determinant means the surface bends up in one direction and down in another, which is a saddle point." if det < 0 else f"A positive determinant means the surface bends the same way in all directions, and fxx = {2 * a} shows that it bends {'up, so the point is a minimum' if a > 0 else 'down, so the point is a maximum'}.") + f" The slopes are 0 at ({x:.3f}, {y:.3f}). With a determinant of 0 this test would not decide.",
+            "", f"flat point ({x:.3f}, {y:.3f})\ndeterminant {det}\n{kind}\n")
+
+
+def nu_jacobian(R):
+    p, q = R.randint(1, 5), R.randint(1, 5)
+    if p == q:
+        return None
+    s, m = p * p + q * q, p * q
+    x, y = p + R.choice([0.5, 1.0, -0.4]), q + R.choice([0.5, -0.4, 0.3])
+    x0, y0, out = x, y, ""
+    for i in range(1, 6):
+        f1, f2 = x * x + y * y - s, x * y - m
+        det = 2 * x * x - 2 * y * y
+        if abs(det) < 0.5:
+            return None
+        dx, dy = (f1 * x - f2 * 2 * y) / det, (2 * x * f2 - y * f1) / det
+        x -= dx
+        y -= dy
+        out += f"step {i}: x = {x:.6f}, y = {y:.6f}\n"
+    if abs(x * x + y * y - s) > 1e-7 or abs(x * y - m) > 1e-7:
+        return None
+    code = _put(r'''int main(void) {
+    double x = @x0@, y = @y0@;
+    for (int i = 1; i <= 5; i++) {
+        double f = x * x + y * y - @s@, g = x * y - @m@;
+        double fx = 2 * x, fy = 2 * y, gx = y, gy = x;  /* the Jacobian: all first derivatives */
+        double det = fx * gy - fy * gx;
+        x -= (f * gy - g * fy) / det;               /* solve the 2 x 2 system for the step */
+        y -= (fx * g - gx * f) / det;
+        printf("step %d: x = %.6f, y = %.6f\n", i, x, y);
+    }
+    return 0;
+}
+''', x0=x0, y0=y0, s=s, m=m)
+    # the C program changes x before it computes y, but f, g and the derivatives were stored first, so both agree
+    return ([f"Solve x^2 + y^2 = {s} and x * y = {m} with Newton's method for two equations, starting at ({x0:g}, {y0:g}).", f"Use the Jacobian to solve the system x^2 + y^2 = {s}, xy = {m}.", "Write Newton's method for a system of two equations in C.", "Compute with a Jacobian matrix in C."], "stdio.h",
+            ["Evaluate both equations at the current point.", "Fill the Jacobian with the four partial derivatives.", "Solve the 2 x 2 system for the step.", "Subtract the step and repeat."], code,
+            f"With one equation Newton's method divides by the derivative. With two, the Jacobian takes its place, and dividing becomes solving a small linear system. From ({x0:g}, {y0:g}) the steps reach ({x:.6f}, {y:.6f}), and indeed {s} and {m} come out when this point is put in. Near the solution the number of correct digits roughly doubles per step. The method fails if the determinant becomes 0, here when x = y or x = -y.", "", out)
+
+
+def nu_double(R):
+    a, b, c = R.randint(1, 5), R.randint(0, 6), R.randint(0, 6)
+    X, Y, n = R.randint(1, 4), R.randint(1, 4), R.choice([10, 20, 40])
+    sq = R.random() < 0.5
+    f = (lambda x, y: a * x * x + b * y + c) if sq else (lambda x, y: a * x * y + b * x + c)
+    hx, hy, s = X / n, Y / n, 0.0
+    for i in range(n):
+        for j in range(n):
+            s += f((i + 0.5) * hx, (j + 0.5) * hy)
+    s = s * hx * hy
+    exact = a * X ** 3 / 3 * Y + b * X * Y * Y / 2 + c * X * Y if sq else a * X * X * Y * Y / 4 + b * X * X * Y / 2 + c * X * Y
+    text = f"{a}x^2 + {b}y + {c}" if sq else f"{a}xy + {b}x + {c}"
+    code = _put(r'''double f(double x, double y) {
+    return @src@;
+}
+
+int main(void) {
+    const int n = @n@;                              /* n x n small boxes */
+    const double hx = @X@.0 / n, hy = @Y@.0 / n;
+    double sum = 0;
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < n; j++) {
+            sum += f((i + 0.5) * hx, (j + 0.5) * hy);   /* the height in the middle of the box */
+        }
+    }
+    printf("volume about %.5f\n", sum * hx * hy);
+    return 0;
+}
+''', src=f"{a} * x * x + {b} * y + {c}" if sq else f"{a} * x * y + {b} * x + {c}", n=n, X=X, Y=Y)
+    return ([f"Compute the double integral of f(x, y) = {text} over 0 <= x <= {X}, 0 <= y <= {Y} with a {n} x {n} grid.", f"Estimate the volume under {text} above the rectangle {X} by {Y} with midpoints.", "Compute a double integral numerically in C."], "stdio.h",
+            [f"Cut the rectangle into {n} x {n} boxes.", "Take the height in the middle of each box.", "Add up the heights and multiply by the area of one box."], code,
+            f"A double integral is the volume between the surface and the rectangle. Every small box contributes its area {hx * hy:g} times the height in its middle, and the sum is {s:.5f}. The exact value is {exact:.5f}" + (", and the midpoint rule meets it because the function is a straight line in each variable." if not sq else ". The small difference comes from the curved x^2, and a finer grid would shrink it with the square of the box size."),
+            "", f"volume about {s:.5f}\n")
+
+
+def nu_descent(R):
+    a, c, b = R.randint(1, 4), R.randint(1, 4), R.choice([0, 0, 1, -1])
+    px, py, rate = R.randint(-4, 4), R.randint(-4, 4), R.choice([0.05, 0.1])
+    if px == 0 or py == 0 or 4 * a * c - b * b <= 0:
+        return None
+    x, y, n = 0.0, 0.0, R.choice([5, 10, 20, 40])
+    out = ""
+    for i in range(1, n + 1):
+        u, v = x - px, y - py
+        gx, gy = 2 * a * u + b * v, b * u + 2 * c * v
+        x -= rate * gx
+        y -= rate * gy
+        if i <= 3 or i == n:
+            out += f"step {i}: ({x:.4f}, {y:.4f})\n"
+    text = f"{a if a > 1 else ''}(x - {px})^2 + {c if c > 1 else ''}(y - {py})^2".replace("- -", "+ ") + (f" {'+' if b > 0 else '-'} (x - {px})(y - {py})".replace("- -", "+ ") if b else "")
+    code = _put(r'''int main(void) {
+    const double rate = @rate@;
+    double x = 0, y = 0;
+    for (int step = 1; step <= @n@; step++) {
+        double u = x - @px@, v = y - @py@;
+        double gx = @gx@, gy = @gy@;                /* the gradient */
+        x -= rate * gx;                             /* against the slope */
+        y -= rate * gy;
+        if (step <= 3 || step == @n@) {
+            printf("step %d: (%.4f, %.4f)\n", step, x, y);
+        }
+    }
+    return 0;
+}
+''', rate=rate, n=n, px=px if px > 0 else f"({px})", py=py if py > 0 else f"({py})", gx=f"{2 * a} * u" + (f" {'+' if b > 0 else '-'} v" if b else ""), gy=(f"{'' if b > 0 else '-'}u + " if b else "") + f"{2 * c} * v")
+    return ([f"Minimize f(x, y) = {text} with {n} steps of gradient descent from (0, 0) and learning rate {rate}.", f"Walk down the surface {text} with gradient descent, rate {rate}.", "Write gradient descent for a function of two variables in C."], "stdio.h",
+            ["Compute both partial derivatives at the current point.", "Move a small step against the gradient.", "Repeat, printing the first steps and the last."], code,
+            f"The gradient points uphill, so subtracting it goes downhill. The step is the slope times the learning rate {rate}, which means the walk slows down by itself near the bottom. The lowest point is ({px}, {py}), and after {n} steps the program is at ({x:.4f}, {y:.4f}). A much larger rate would jump over the bottom and could move away from it.", "", out)
+
+
+def nu_newtonmin(R):
+    a, b, c = R.randint(1, 5), R.randint(-2, 2), R.randint(1, 5)
+    d, e = R.randint(-9, 9), R.randint(-9, 9)
+    det = 4 * a * c - b * b
+    if det <= 0 or b == 0:
+        return None
+    x0, y0 = R.randint(-3, 3), R.randint(-3, 3)
+    gx, gy = 2 * a * x0 + b * y0 + d, b * x0 + 2 * c * y0 + e
+    sx, sy = (2 * c * gx - b * gy) / det, (2 * a * gy - b * gx) / det
+    x, y = x0 - sx, y0 - sy
+    if min(abs(x), abs(y)) < 0.005 or (gx == 0 and gy == 0):
+        return None
+    ex, ey = 2 * a * x + b * y + d, b * x + 2 * c * y + e
+    q = (a, b, c, d, e)
+    code = _put(r'''int main(void) {
+    const double fxx = @xx@, fxy = @xy@, fyy = @yy@;    /* the Hessian of @t@ */
+    double x = @x0@, y = @y0@;
+    double gx = fxx * x + fxy * y + @d@, gy = fxy * x + fyy * y + @e@;
+    double det = fxx * fyy - fxy * fxy;
+    printf("gradient (%g, %g)\n", gx, gy);
+    x -= (fyy * gx - fxy * gy) / det;               /* the Hessian's inverse times the gradient */
+    y -= (fxx * gy - fxy * gx) / det;
+    printf("minimum (%.4f, %.4f)\n", x, y);
+    return 0;
+}
+''', xx=2 * a, xy=b, yy=2 * c, t=_quad2_text(q), x0=x0, y0=y0, d=d if d >= 0 else f"({d})", e=e if e >= 0 else f"({e})")
+    return ([f"Find the minimum of {_quad2_text(q)} with one Newton step from ({x0}, {y0}), using gradient and Hessian.", f"Use the Hessian to jump to the minimum of {_quad2_text(q)}.", "Write Newton's method for minimizing a function of two variables in C."], "stdio.h",
+            ["Compute the gradient at the start.", "Write down the Hessian.", "Multiply the gradient by the inverse of the Hessian.", "Subtract the result from the point."], code,
+            f"Gradient descent knows only the slope and has to guess the step size. The Hessian adds how the slope changes, so Newton's method can compute the step: from the gradient ({gx}, {gy}) it follows that x changes by {-sx:.4f} and y by {-sy:.4f}. For a quadratic function one step is enough. In machine learning the full Hessian is rarely used, because a model with n weights has n^2 second derivatives.",
+            "", f"gradient ({gx}, {gy})\nminimum ({x:.4f}, {y:.4f})\n")
+
+
+def nu_multiplier(R):
+    a, b, p, q = R.randint(1, 5), R.randint(1, 5), R.randint(1, 4), R.randint(1, 4)
+    c = R.randint(5, 30)
+    den = p * p / a + q * q / b
+    lam = 2 * c / den
+    x, y = lam * p / (2 * a), lam * q / (2 * b)
+    f = a * x * x + b * y * y
+    code = _put(r'''int main(void) {
+    const double a = @a@, b = @b@, p = @p@, q = @q@, c = @c@;
+    double lambda = 2 * c / (p * p / a + q * q / b);
+    double x = lambda * p / (2 * a), y = lambda * q / (2 * b);
+    printf("x = %.4f, y = %.4f, lambda = %.4f\n", x, y, lambda);
+    printf("smallest value %.4f\n", a * x * x + b * y * y);
+    printf("condition gives %.4f\n", p * x + q * y);
+    return 0;
+}
+''', a=a, b=b, p=p, q=q, c=c)
+    t = lambda k, v: v if k == 1 else f"{k}{v}"
+    goal, cond = f"{t(a, 'x^2')} + {t(b, 'y^2')}", f"{t(p, 'x')} + {t(q, 'y')} = {c}"
+    return ([f"Minimize {goal} subject to {cond} with a Lagrange multiplier.", f"Use the method of Lagrange multipliers for {goal} with the condition {cond}.", "Solve a problem with a condition by Lagrange multipliers in C."], "stdio.h",
+            ["Set the gradient of the goal equal to lambda times the gradient of the condition.", "Express x and y with lambda.", "Put both into the condition and solve for lambda.", "Compute x, y and the value."], code,
+            f"At the best point the two gradients are parallel, because otherwise one could move along the condition and still improve. That gives {2 * a}x = {t(p, 'lambda') if p > 1 else 'lambda'} and {2 * b}y = {t(q, 'lambda') if q > 1 else 'lambda'}, and the condition then fixes lambda = {lam:.4f}. The best point is ({x:.4f}, {y:.4f}) with the value {f:.4f}. Lambda also has a meaning: raising {c} by a little raises the smallest value by about {lam:.4f} times as much.",
+            "", f"x = {x:.4f}, y = {y:.4f}, lambda = {lam:.4f}\nsmallest value {f:.4f}\ncondition gives {p * x + q * y:.4f}\n")
+
+
+def nu_balance(R):
+    mu = R.choice([0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.012, 0.03, 0.08, 0.25])
+    n = R.choice([20, 30, 40])
+    f = lambda x: x - (1 - mu) / ((x + mu) * (x + mu)) + mu / ((1 - mu - x) * (1 - mu - x))
+    lo, hi = 0.1, 1 - mu - 1e-3
+    if not (f(lo) < 0 < f(hi)):
+        return None
+    for _ in range(n):
+        mid = (lo + hi) / 2
+        if f(mid) < 0:
+            lo = mid
+        else:
+            hi = mid
+    code = _put(r'''const double mu = @mu@;                             /* the smaller body's share of the total mass */
+
+double push(double x) {                             /* 0 where gravity and rotation balance */
+    double r1 = x + mu, r2 = 1 - mu - x;            /* distances to the large and the small body */
+    return x - (1 - mu) / (r1 * r1) + mu / (r2 * r2);
+}
+
+int main(void) {
+    double low = 0.1, high = 1 - mu - 1e-3;
+    for (int i = 0; i < @n@; i++) {                 /* halve the range that holds the balance point */
+        double mid = (low + high) / 2;
+        if (push(mid) < 0) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    printf("balance point at x = %.6f\n", low);
+    printf("distance to the small body: %.6f\n", 1 - mu - low);
+    return 0;
+}
+''', mu=mu, n=n)
+    return ([f"Find the Lagrange point L1 between two bodies whose smaller one has {mu:g} of the total mass, by bisection with {n} steps.", f"Compute where a satellite stays balanced between two orbiting bodies (L1) for the mass share {mu:g}, with {n} halvings.", "Compute the Lagrange point L1 in C."], "stdio.h",
+            ["Use units in which the distance of the two bodies and the total mass are 1.", "Add up the two pulls and the effect of the rotation.", "Halve the range between the bodies until the balance point is found."], code,
+            f"Seen from the rotating line between the two bodies, three effects act on a satellite: the pull of the large body, the pull of the small one and the outward push of the rotation. L1 is the place between them where they cancel. Bisection finds it at x = {lo:.6f}, which is {1 - mu - lo:.6f} from the small body. There are five such points; the other two on the line lie outside the bodies, and two form equal-sided triangles with them. Lagrange points share only the name with Lagrange multipliers.",
+            "", f"balance point at x = {lo:.6f}\ndistance to the small body: {1 - mu - lo:.6f}\n")
+
+
+NUMERIC_KINDS = [(nu_rules, 9), (nu_divided, 7), (nu_forward, 5), (nu_lagrange, 4), (nu_slope, 4), (nu_polycalc, 4), (nu_taylor, 2), (nu_ode, 5), (nu_gradient, 5), (nu_hessian, 5),
+                 (nu_jacobian, 4), (nu_double, 4), (nu_descent, 5), (nu_newtonmin, 4), (nu_multiplier, 5), (nu_balance, 1)]
+
+NUMERIC_QA = [   # (wordings, the last one kept for the test; answer; entries for ask_wordings())
+    (["What is Simpson's 1/3 rule?", "Why does Simpson's 1/3 rule need an even number of intervals?", "How are the weights 1, 4, 2, 4, 1 used?"],
+     "Simpson's 1/3 rule lays a parabola through every three neighboring points and adds up the areas. The heights get the weights 1, 4, 2, 4, ..., 4, 1, and the sum is multiplied by h / 3. Each parabola covers two intervals, so their number must be even. The rule is exact for polynomials up to degree 3.",
+     "@N Simpson's 1/3 rule @D the trapezoid rule ~ Simpson's 1/3 rule @V write Simpson's 1/3 rule in C // integrate a function numerically"),
+    (["What is Simpson's 3/8 rule?", "When should I use Simpson's 3/8 rule?", "How does the 3/8 rule differ from the 1/3 rule?"],
+     "Simpson's 3/8 rule lays a cubic through every four neighboring points. The weights are 1, 3, 3, 2, 3, 3, ..., 1, the sum is multiplied by 3h / 8, and the number of intervals must be a multiple of 3. Its accuracy is similar to the 1/3 rule. It helps when the number of intervals is odd: use it for three of them and the 1/3 rule for the rest.",
+     "@N Simpson's 3/8 rule @D Simpson's 1/3 rule ~ Simpson's 3/8 rule @V write Simpson's 3/8 rule in C"),
+    (["What are divided differences?", "How does Newton's general interpolation work?", "Which interpolation formula works for points with unequal spacing?"],
+     "Divided differences are slopes of slopes: first (y1 - y0) / (x1 - x0), then differences of those slopes divided by the wider distance in x. They are the coefficients of Newton's interpolation polynomial c0 + c1(x - x0) + c2(x - x0)(x - x1) + ... The points may have any spacing, and adding a point only adds one term.",
+     "@N Newton's divided differences // a divided difference table // Newton's general interpolation formula @V interpolate points with divided differences // write Newton's divided difference formula in C"),
+    (["What is the difference between Newton's forward formula and divided differences?", "When can I use forward differences?", "Which Newton formula fits equally spaced points?"],
+     "Newton's forward formula is for equally spaced points and uses plain differences of neighbors, with s = (x - x0) / h as the variable. Divided differences also divide by the distance in x, so they work for any spacing. For equal spacing both give the same polynomial. The forward formula is handy near the start of a table, and a backward version near its end.",
+     "@N Newton's forward interpolation formula @D forward differences ~ divided differences @V interpolate equally spaced values in C"),
+    (["What is Lagrange interpolation?", "How does the Lagrange formula build its polynomial?", "Do Lagrange and Newton interpolation give different curves?"],
+     "Lagrange interpolation adds up the y values, each multiplied by a weight that is 1 at its own point and 0 at all the others. Newton's form writes the same polynomial differently, so both give the same curve. Newton's form is cheaper to extend by a point, while the Lagrange formula needs no table.",
+     "@N Lagrange interpolation @D Lagrange interpolation ~ Newton interpolation @V write Lagrange interpolation in C"),
+    (["What is a Jacobian matrix?", "What is the Jacobian used for?", "How does Newton's method solve several equations at once?"],
+     "The Jacobian holds the first derivatives of several functions: one row per function and one column per variable. It describes how all outputs change when the inputs change a little. Newton's method for a system of equations uses it in place of the derivative: solve Jacobian * step = values, then subtract the step. Backpropagation multiplies such matrices from layer to layer.",
+     "@N a Jacobian matrix @D a gradient ~ a Jacobian matrix @V compute a Jacobian in C // solve two nonlinear equations in C"),
+    (["What is a Hessian matrix?", "How does the Hessian show whether a point is a minimum?", "Why is the Hessian rarely used for large neural networks?"],
+     "The Hessian is the square matrix of all second derivatives of a function, so it describes how the surface bends. At a flat point of two variables, a positive determinant with fxx > 0 means a minimum, with fxx < 0 a maximum, and a negative determinant a saddle point. A model with n weights has n^2 entries, which is too much for large networks.",
+     "@N a Hessian matrix @D a Jacobian matrix ~ a Hessian matrix @V classify a critical point with the Hessian"),
+    (["What is a partial derivative?", "What does the gradient of a function tell me?", "Why does gradient descent subtract the gradient?"],
+     "A partial derivative is the slope of a function when only one of its variables changes. All partial derivatives together form the gradient, which points in the direction of the steepest rise, with a length equal to that slope. Gradient descent looks for a low point, so it steps the opposite way by subtracting the gradient times a small learning rate.",
+     "@N a partial derivative // the gradient of a function @D a derivative ~ a partial derivative @V compute partial derivatives numerically"),
+    (["What is a Lagrange multiplier?", "How do I minimize a function under a condition?", "What does the value of a Lagrange multiplier mean?"],
+     "Lagrange multipliers find the best point of a function under a condition such as x + y = 10. At that point the gradient of the function is a multiple of the gradient of the condition, and the factor is the multiplier lambda. Solve these equations together with the condition. Lambda tells how much the best value changes when the condition is relaxed a little.",
+     "@N a Lagrange multiplier // optimization with a constraint @V use Lagrange multipliers in C"),
+    (["What is a Lagrange point?", "How many Lagrange points are there?", "Where does a satellite keep its place between two orbiting bodies?"],
+     "A Lagrange point is a place where the pull of two orbiting bodies and the effect of the rotation balance, so a small object keeps its position relative to both. There are five: three on the line through the bodies and two that form equal-sided triangles with them. They have no closed formula on the line, so programs find them numerically, for example by bisection.",
+     "@N a Lagrange point @D a Lagrange point ~ a Lagrange multiplier @V compute a Lagrange point in C"),
+    (["What is the difference between Euler's method and Runge-Kutta?", "How do I solve a differential equation in C?", "Why is Euler's method inaccurate?"],
+     "Both step along a curve whose slope is given. Euler uses only the slope at the start of a step, so its error shrinks just in proportion to the step size. The fourth-order Runge-Kutta method averages four slopes, at the start, twice in the middle and at the end, and halving the step cuts its error to about one sixteenth.",
+     "@N Euler's method // the Runge-Kutta method @D Euler's method ~ the Runge-Kutta method @V solve a differential equation numerically"),
+    (["How do I compute a derivative numerically?", "Why is a central difference better than a forward difference?", "Why must the step in a numerical derivative not be too small?"],
+     "Divide the change of the function by a small step h. The forward difference uses f(x + h) - f(x), and the central one uses (f(x + h) - f(x - h)) / 2h, where most of the error cancels. A smaller h helps only up to a point: then f(x + h) and f(x) are almost equal, and rounding errors are blown up by the division.",
+     "@N a numerical derivative // a central difference @D a forward difference ~ a central difference @V estimate a derivative in C"),
+    (["What is a Taylor series?", "How can a computer calculate sin(x) by adding terms?", "Why does a Taylor series need few terms near 0?"],
+     "A Taylor series writes a smooth function as a sum of powers of x whose factors come from its derivatives at one point. For exp(x) around 0 it is 1 + x + x^2/2 + x^3/6 + ... In a program each term follows from the last one by a multiplication and a division. Close to 0 the powers shrink quickly, so a few terms are enough.",
+     "@N a Taylor series @V compute exp with a Taylor series // approximate sin with a series in C"),
+]
+
+
+def make_numeric(seed, tests, taken):
+    """Numerical analysis and calculus: (documents, test items, checks to run)."""
+    return make_area(seed, 411, "numeric", NUMERIC_KINDS, NUMERIC_QA, 3000, 110, 16, tests, taken)
+
+
+# ----------------------------------------------------------------------------- linear algebra and dimensionality reduction
+# Written for this dataset with made-up numbers. Python repeats every calculation, so the output is known.
+def _matrix(R, n, lo=-6, hi=9):
+    return [[R.randint(lo, hi) for _ in range(n)] for _ in range(n)]
+
+
+def _det(m):
+    """Exact determinant of a small whole-number matrix."""
+    if len(m) == 1:
+        return m[0][0]
+    return sum((-1) ** j * m[0][j] * _det([r[:j] + r[j + 1:] for r in m[1:]]) for j in range(len(m)))
+
+
+def _mtext(m):
+    return "[" + "; ".join(_js(r, " ") for r in m) + "]"
+
+
+def _z(v, eps=5e-7):
+    """No negative zero in the output."""
+    return 0.0 if abs(v) < eps else v
+
+
+def la_solve(R):
+    n = R.choice([2, 3, 3, 4])
+    m = _matrix(R, n)
+    d = _det(m)
+    if d == 0:
+        return None
+    x = [R.randint(-5, 6) for _ in range(n)]
+    b = [sum(a * v for a, v in zip(r, x)) for r in m]
+    names = "xyzw"[:n]
+    eqs = "; ".join(" ".join((("- " if v < 0 else "+ ") if any(r[:j]) else ("-" if v < 0 else "")) + (names[j] if abs(v) == 1 else f"{abs(v)}{names[j]}") for j, v in enumerate(r) if v) + f" = {t}" for r, t in zip(m, b))
+    if any(not any(r) for r in m):
+        return None
+    code = _put(r'''#define N @n@
+
+int main(void) {
+    double a[N][N + 1] = {                          /* the last column is the right side */
+@rows@
+    };
+    double det = 1;
+    for (int c = 0; c < N; c++) {
+        int pivot = c;
+        for (int r = c + 1; r < N; r++) {           /* the largest entry keeps rounding errors small */
+            if (fabs(a[r][c]) > fabs(a[pivot][c])) {
+                pivot = r;
+            }
+        }
+        if (fabs(a[pivot][c]) < 1e-12) {
+            puts("no single solution");
+            return 0;
+        }
+        if (pivot != c) {
+            for (int k = 0; k <= N; k++) {
+                double t = a[c][k];
+                a[c][k] = a[pivot][k];
+                a[pivot][k] = t;
+            }
+            det = -det;                             /* swapping two rows flips the sign */
+        }
+        det *= a[c][c];
+        for (int r = c + 1; r < N; r++) {
+            double factor = a[r][c] / a[c][c];
+            for (int k = c; k <= N; k++) {
+                a[r][k] -= factor * a[c][k];
+            }
+        }
+    }
+    double x[N];
+    for (int r = N - 1; r >= 0; r--) {              /* back substitution */
+        x[r] = a[r][N];
+        for (int k = r + 1; k < N; k++) {
+            x[r] -= a[r][k] * x[k];
+        }
+        x[r] /= a[r][r];
+    }
+    printf("determinant %.2f\n", det);
+    for (int r = 0; r < N; r++) {
+        printf("%c = %.3f\n", "xyzw"[r], fabs(x[r]) < 1e-9 ? 0.0 : x[r]);
+    }
+    return 0;
+}
+''', n=n, rows=_grid([r + [t] for r, t in zip(m, b)]))
+    return ([f"Solve the linear system {eqs} with Gaussian elimination and print the determinant.", f"Solve {n} linear equations: {eqs}.", "Write Gaussian elimination with pivoting in C.", "Solve a system of linear equations in C."], "stdio.h math.h",
+            ["Store the equations as rows with the right side as an extra column.", "In each column, move the row with the largest entry up.", "Subtract multiples of it so that zeros appear below.", "Solve from the last row upwards."], code,
+            f"Elimination keeps the solution the same while it turns the matrix into a triangle, where the last equation has only one unknown. The solution is {', '.join(f'{c} = {v}' for c, v in zip(names, x))}. As a check, the first equation gives {b[0]} again. The product of the pivots, with a sign change for every swap, is the determinant {d}. It is not 0, so there is exactly one solution.",
+            "", f"determinant {d:.2f}\n" + "".join(f"{c} = {v:.3f}\n" for c, v in zip(names, x)))
+
+
+def la_det(R):
+    n = R.choice([2, 3, 3, 4])
+    m = _matrix(R, n)
+    if R.random() < 0.15 and n > 2:
+        m[2] = [a + b for a, b in zip(m[0], m[1])]
+    d = _det(m)
+    code = _put(r'''#define N @n@
+
+long determinant(int n, const int m[N][N]) {        /* expand along the first row */
+    if (n == 1) {
+        return m[0][0];
+    }
+    long sum = 0;
+    for (int skip = 0, sign = 1; skip < n; skip++, sign = -sign) {
+        int part[N][N];
+        for (int r = 1; r < n; r++) {
+            for (int c = 0, to = 0; c < n; c++) {
+                if (c != skip) {
+                    part[r - 1][to++] = m[r][c];
+                }
+            }
+        }
+        sum += sign * m[0][skip] * determinant(n - 1, (const int (*)[N])part);
+    }
+    return sum;
+}
+
+int main(void) {
+    const int m[N][N] = {
+@rows@
+    };
+    long d = determinant(N, m);
+    printf("determinant %ld\n%s\n", d, d ? "the matrix has an inverse" : "the matrix has no inverse");
+    return 0;
+}
+''', n=n, rows=_grid(m))
+    return ([f"Compute the determinant of {_mtext(m)} by cofactor expansion.", f"Find the determinant of the {n} x {n} matrix {_mtext(m)} and say whether it has an inverse.", "Compute a determinant recursively in C."], "stdio.h",
+            ["Return the only entry of a 1 x 1 matrix.", "For each entry of the first row, cross out its row and column.", "Multiply the entry by the determinant of the rest.", "Add up with alternating signs."], code,
+            f"Every entry of the first row {_js(m[0], ' ')} is multiplied by the determinant of what remains without its row and column, with the signs + - + -. The total is {d}. " + ("Because it is 0, the rows depend on each other and the matrix cannot be inverted. " if d == 0 else "It is not 0, so the rows are independent and an inverse exists. ") + "The work grows like n!, so elimination is the better choice for large matrices.",
+            "", f"determinant {d}\n{'the matrix has an inverse' if d else 'the matrix has no inverse'}\n")
+
+
+def la_inverse(R):
+    n = R.choice([2, 3])
+    m = _matrix(R, n, -5, 7)
+    d = _det(m)
+    if d == 0 or abs(d) > 200:
+        return None
+    adj = [[(-1) ** (i + j) * (_det([r[:i] + r[i + 1:] for k, r in enumerate(m) if k != j]) if n > 1 else 1) for j in range(n)] for i in range(n)]
+    inv = [[v / d for v in r] for r in adj]
+    if any(0 < abs(v) < 0.0006 for r in inv for v in r):
+        return None
+    code = _put(r'''#define N @n@
+
+int main(void) {
+    double a[N][2 * N] = {                          /* the matrix; the right half starts empty */
+@rows@
+    };
+    for (int i = 0; i < N; i++) {
+        a[i][N + i] = 1;                            /* the identity matrix on the right */
+    }
+    for (int c = 0; c < N; c++) {
+        int pivot = c;
+        for (int r = c + 1; r < N; r++) {
+            if (fabs(a[r][c]) > fabs(a[pivot][c])) {
+                pivot = r;
+            }
+        }
+        for (int k = 0; k < 2 * N; k++) {
+            double t = a[c][k];
+            a[c][k] = a[pivot][k];
+            a[pivot][k] = t;
+        }
+        double p = a[c][c];
+        for (int k = 0; k < 2 * N; k++) {
+            a[c][k] /= p;                           /* the pivot becomes 1 */
+        }
+        for (int r = 0; r < N; r++) {
+            double factor = r == c ? 0 : a[r][c];
+            for (int k = 0; k < 2 * N; k++) {
+                a[r][k] -= factor * a[c][k];
+            }
+        }
+    }
+    for (int r = 0; r < N; r++) {
+        for (int c = N; c < 2 * N; c++) {
+            printf("%8.4f", fabs(a[r][c]) < 1e-9 ? 0.0 : a[r][c]);
+        }
+        printf("\n");
+    }
+    return 0;
+}
+''', n=n, rows=_grid(m))
+    return ([f"Invert the matrix {_mtext(m)} with Gauss-Jordan elimination.", f"Find the inverse of {_mtext(m)}.", "Invert a matrix in C."], "stdio.h math.h",
+            ["Write the identity matrix next to the matrix.", "Make each pivot 1 and clear its column in all other rows.", "Read the inverse from the right half."], code,
+            f"Every row operation that turns the left half into the identity also acts on the right half, which therefore ends up as the inverse. The determinant is {d}, so the inverse exists; its first entry is {adj[0][0]} / {d} = {inv[0][0]:.4f}. Multiplying the matrix by its inverse gives the identity. To solve a single system, elimination alone is faster than inverting.",
+            "", "".join("".join(f"{_z(v):8.4f}" for v in r) + "\n" for r in inv))
+
+
+def la_vectors(R):
+    a, b = [R.randint(-6, 7) for _ in range(3)], [R.randint(-6, 7) for _ in range(3)]
+    dot = sum(x * y for x, y in zip(a, b))
+    c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    la, lb, lc = (math.sqrt(sum(x * x for x in v)) for v in (a, b, c))
+    if la == 0 or lb == 0 or lc == 0:
+        return None
+    ang = math.acos(dot / (la * lb)) * 180 / math.pi
+    code = _put(r'''double dot(const double *a, const double *b) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+int main(void) {
+    const double a[3] = {@a@}, b[3] = {@b@};
+    const double c[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+    double angle = acos(dot(a, b) / sqrt(dot(a, a) * dot(b, b))) * 180 / acos(-1);
+    printf("dot %g\ncross (%g, %g, %g)\n", dot(a, b), c[0] + 0.0, c[1] + 0.0, c[2] + 0.0);
+    printf("angle %.2f degrees\narea %.3f\n", angle, sqrt(dot(c, c)));
+    return 0;
+}
+''', a=_js(a), b=_js(b))
+    return ([f"Compute the dot product, the cross product and the angle of the vectors ({_js(a)}) and ({_js(b)}).", f"Find a vector perpendicular to ({_js(a)}) and ({_js(b)}), and the angle between them.", "Write dot product and cross product in C."], "stdio.h math.h",
+            ["Multiply matching entries and add them up for the dot product.", "Build the cross product from three small differences.", "Get the angle from the dot product and the lengths.", "Use the length of the cross product as the area."], code,
+            f"The dot product {dot} is a single number: " + ("0 means a right angle." if dot == 0 else f"it is {'positive, so the angle is below' if dot > 0 else 'negative, so the angle is above'} 90 degrees.") + f" The cross product ({_js(c)}) is a vector at right angles to both, and its length {lc:.3f} is the area of the parallelogram they span. Swapping the two vectors flips its direction. The angle itself is {ang:.2f} degrees.",
+            "", f"dot {dot}\ncross ({_js(c)})\nangle {ang:.2f} degrees\narea {lc:.3f}\n")
+
+
+def la_eigen2(R):
+    a, b, c, d = R.randint(-4, 8), R.randint(-4, 6), R.randint(-4, 6), R.randint(-4, 8)
+    if R.random() < 0.6:
+        c = b
+    t, det = a + d, a * d - b * c
+    s = t * t - 4 * det
+    if b == 0 or s <= 0:
+        return None
+    l1, l2 = (t + math.sqrt(s)) / 2, (t - math.sqrt(s)) / 2
+    if any(0 < abs(v) < 0.001 for v in (l1, l2, l1 - a, l2 - a)):
+        return None
+    eq = ("" if t == 0 else f" {'-' if t > 0 else '+'} {'' if abs(t) == 1 else abs(t)}x") + ("" if det == 0 else f" {'+' if det > 0 else '-'} {abs(det)}")
+    code = _put(r'''int main(void) {
+    const double a = @a@, b = @b@, c = @c@, d = @d@;    /* the matrix [a b; c d] */
+    double trace = a + d, det = a * d - b * c;
+    double root = sqrt(trace * trace - 4 * det);
+    double value[2] = {(trace + root) / 2, (trace - root) / 2};
+    for (int i = 0; i < 2; i++) {
+        printf("eigenvalue %.4f with vector (%.4f, %.4f)\n", value[i] + 0.0, b, value[i] - a);
+    }
+    return 0;
+}
+''', a=a, b=b, c=c, d=d)
+    return ([f"Find the eigenvalues and eigenvectors of [{a} {b}; {c} {d}].", f"Compute both eigenvalues of the 2 x 2 matrix with the rows ({a}, {b}) and ({c}, {d}).", "Compute eigenvalues of a 2 x 2 matrix in C."], "stdio.h math.h",
+            ["Compute the trace and the determinant.", "Solve x^2 - trace * x + det = 0.", "Use (b, value - a) as a vector for each value."], code,
+            f"An eigenvector keeps its direction when the matrix is applied, and the eigenvalue is the factor by which it is stretched. For a 2 x 2 matrix the values solve x^2{eq} = 0, which gives {l1:.4f} and {l2:.4f}. Their sum is the trace {t} and their product the determinant {det}. " + ("The matrix is symmetric, so the two vectors are at right angles." if b == c else "The matrix is not symmetric, so the two vectors need not be at right angles."),
+            "", "".join(f"eigenvalue {_z(v):.4f} with vector ({b:.4f}, {_z(v - a):.4f})\n" for v in (l1, l2)))
+
+
+def la_power(R):
+    n = R.choice([2, 3, 3])
+    m = _matrix(R, n, 0, 6)
+    for i in range(n):
+        for j in range(i):
+            m[i][j] = m[j][i]
+        m[i][i] += R.randint(1, 6)
+    v, steps, lam, last = [1.0] * n, R.choice([15, 20, 30, 40]), 0.0, 0.0
+    for _ in range(steps):
+        w = []
+        for r in m:
+            t = 0.0
+            for p, q in zip(r, v):
+                t += p * q
+            w.append(t)
+        s = 0.0
+        for t in w:
+            s += t * t
+        last, lam = lam, math.sqrt(s)
+        v = [t / lam for t in w]
+    if abs(lam - last) > 1e-9:
+        return None
+    code = _put(r'''#define N @n@
+
+int main(void) {
+    const double m[N][N] = {
+@rows@
+    };
+    double v[N], length = 0;
+    for (int i = 0; i < N; i++) {
+        v[i] = 1;
+    }
+    for (int step = 0; step < @steps@; step++) {
+        double w[N] = {0}, sum = 0;
+        for (int r = 0; r < N; r++) {
+            for (int c = 0; c < N; c++) {
+                w[r] += m[r][c] * v[c];
+            }
+            sum += w[r] * w[r];
+        }
+        length = sqrt(sum);                         /* how much this step stretched the vector */
+        for (int i = 0; i < N; i++) {
+            v[i] = w[i] / length;                   /* back to length 1 */
+        }
+    }
+    printf("largest eigenvalue %.4f\nvector", length);
+    for (int i = 0; i < N; i++) {
+        printf(" %.4f", v[i]);
+    }
+    printf("\n");
+    return 0;
+}
+''', n=n, rows=_grid(m), steps=steps)
+    return ([f"Find the largest eigenvalue of {_mtext(m)} with {steps} steps of power iteration.", f"Use power iteration on the symmetric matrix {_mtext(m)}.", "Write power iteration in C."], "stdio.h math.h",
+            ["Start with a vector of ones.", "Multiply it by the matrix.", "Divide by its length, so it does not grow without limit.", "Repeat; the length approaches the largest eigenvalue."], code,
+            f"Each multiplication stretches the part along the strongest eigenvector more than all other parts, so after enough steps only that direction is left. The vector settles at ({_jf(v, 4)}), and one more multiplication stretches it by {lam:.4f}. The method finds only the eigenvalue with the largest size, and it is slow when two of them are almost equally large.",
+            "", f"largest eigenvalue {lam:.4f}\nvector{''.join(f' {t:.4f}' for t in v)}\n")
+
+
+def la_lu(R):
+    n = R.choice([2, 3, 3])
+    L = [[1.0 if i == j else float(R.randint(-3, 4)) if j < i else 0.0 for j in range(n)] for i in range(n)]
+    U = [[float(R.choice([-4, -3, -2, 1, 2, 3, 5]) if i == j else R.randint(-4, 6)) if j >= i else 0.0 for j in range(n)] for i in range(n)]
+    m = [[int(sum(L[i][k] * U[k][j] for k in range(n))) for j in range(n)] for i in range(n)]
+    d = 1
+    for i in range(n):
+        d *= int(U[i][i])
+    show = lambda M: "".join("".join(f"{v + 0.0:6g}" for v in r) + "\n" for r in M)
+    code = _put(r'''#define N @n@
+
+void show(const char *name, const double m[N][N]) {
+    printf("%s\n", name);
+    for (int r = 0; r < N; r++) {
+        for (int c = 0; c < N; c++) {
+            printf("%6g", m[r][c] + 0.0);
+        }
+        printf("\n");
+    }
+}
+
+int main(void) {
+    double u[N][N] = {
+@rows@
+    }, l[N][N] = {{0}}, det = 1;
+    for (int c = 0; c < N; c++) {
+        l[c][c] = 1;
+        for (int r = c + 1; r < N; r++) {
+            l[r][c] = u[r][c] / u[c][c];            /* remember the factor */
+            for (int k = c; k < N; k++) {
+                u[r][k] -= l[r][c] * u[c][k];
+            }
+        }
+        det *= u[c][c];
+    }
+    show("L", (const double (*)[N])l);
+    show("U", (const double (*)[N])u);
+    printf("determinant %g\n", det);
+    return 0;
+}
+''', n=n, rows=_grid(m))
+    return ([f"Split the matrix {_mtext(m)} into L and U (LU decomposition).", f"Compute the LU decomposition of {_mtext(m)} and the determinant from it.", "Write an LU decomposition in C."], "stdio.h",
+            ["Start with U as a copy of the matrix and L as the identity.", "Clear each column below the diagonal of U.", "Store the factors that were used in L.", "Multiply the diagonal of U for the determinant."], code,
+            f"Elimination already computes everything: U is the triangle that remains, and L keeps the factors, so L times U gives the matrix back. Here the diagonal of U multiplies to the determinant {d}. Once L and U are known, every new right side is solved with two quick substitutions. This short version does not swap rows, so it would fail on a pivot of 0.",
+            "", f"L\n{show(L)}U\n{show(U)}determinant {d}\n")
+
+
+def la_rank(R):
+    r, c = R.randint(3, 4), R.randint(3, 4)
+    base = [[R.randint(-4, 5) for _ in range(c)] for _ in range(R.randint(1, 3))]
+    m = [list(b) for b in base]
+    while len(m) < r:
+        p, q = R.choice(base), R.choice(base)
+        k = R.choice([1, 2, -1])
+        m.append([a + k * b for a, b in zip(p, q)])
+    m = m[:r]
+    R.shuffle(m)
+    from fractions import Fraction
+    a, rank = [[Fraction(v) for v in x] for x in m], 0
+    for col in range(c):
+        p = next((i for i in range(rank, r) if a[i][col]), None)
+        if p is None:
+            continue
+        a[rank], a[p] = a[p], a[rank]
+        for i in range(rank + 1, r):
+            f = a[i][col] / a[rank][col]
+            a[i] = [x - f * y for x, y in zip(a[i], a[rank])]
+        rank += 1
+        if rank == r:
+            break
+    if rank == 0:
+        return None
+    code = _put(r'''#define ROWS @r@
+#define COLS @c@
+
+int main(void) {
+    double m[ROWS][COLS] = {
+@rows@
+    };
+    int rank = 0;
+    for (int c = 0; c < COLS && rank < ROWS; c++) {
+        int pivot = rank;
+        for (int r = rank + 1; r < ROWS; r++) {
+            if (fabs(m[r][c]) > fabs(m[pivot][c])) {
+                pivot = r;
+            }
+        }
+        if (fabs(m[pivot][c]) < 1e-9) {
+            continue;                               /* nothing left in this column */
+        }
+        for (int k = 0; k < COLS; k++) {
+            double t = m[rank][k];
+            m[rank][k] = m[pivot][k];
+            m[pivot][k] = t;
+        }
+        for (int r = rank + 1; r < ROWS; r++) {
+            double factor = m[r][c] / m[rank][c];
+            for (int k = c; k < COLS; k++) {
+                m[r][k] -= factor * m[rank][k];
+            }
+        }
+        rank++;
+    }
+    printf("rank %d of at most %d\n", rank, ROWS < COLS ? ROWS : COLS);
+    return 0;
+}
+''', r=r, c=c, rows=_grid(m))
+    top = min(r, c)
+    return ([f"Find the rank of the matrix {_mtext(m)}.", f"How many independent rows does {_mtext(m)} have?", "Compute the rank of a matrix in C."], "stdio.h math.h",
+            ["Go through the columns and look for a usable pivot.", "Skip a column without one.", "Clear the entries below the pivot.", "Count the pivots."], code,
+            f"The rank counts the rows that cannot be built from the others. Elimination turns dependent rows into zeros, and {rank} pivot{'s' if rank > 1 else ''} remain{'' if rank > 1 else 's'}. " + (f"That is the largest rank possible for a {r} x {c} matrix." if rank == top else f"A {r} x {c} matrix could reach {top}, so {'some rows are' if r - rank > 1 else 'one row is'} a combination of the others.") + " Rounding can leave tiny values instead of zeros, so the test uses a small limit.",
+            "", f"rank {rank} of at most {top}\n")
+
+
+def la_ortho(R):
+    a, b = [R.randint(-4, 5) for _ in range(3)], [R.randint(-4, 5) for _ in range(3)]
+    la = math.sqrt(sum(v * v for v in a))
+    if la == 0:
+        return None
+    q1 = [v / la for v in a]
+    s = 0.0
+    for x, y in zip(q1, b):
+        s += x * y
+    w = [y - s * x for x, y in zip(q1, b)]
+    t = 0.0
+    for v in w:
+        t += v * v
+    if t < 0.01 or any(abs(v) < 5e-5 for v in q1 + w):
+        return None
+    q2 = [v / math.sqrt(t) for v in w]
+    code = _put(r'''double dot(const double *a, const double *b) {
+    double sum = 0;
+    for (int i = 0; i < 3; i++) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+}
+
+void scale_to_one(double *v) {
+    double length = sqrt(dot(v, v));
+    for (int i = 0; i < 3; i++) {
+        v[i] /= length;
+    }
+}
+
+int main(void) {
+    double a[3] = {@a@}, b[3] = {@b@};
+    scale_to_one(a);
+    double share = dot(a, b);                       /* how much of b points along a */
+    for (int i = 0; i < 3; i++) {
+        b[i] -= share * a[i];
+    }
+    scale_to_one(b);
+    printf("(%.4f, %.4f, %.4f)\n(%.4f, %.4f, %.4f)\n", a[0], a[1], a[2], b[0], b[1], b[2]);
+    printf("dot product %.4f\n", fabs(dot(a, b)));
+    return 0;
+}
+''', a=_js(a), b=_js(b))
+    return ([f"Make the vectors ({_js(a)}) and ({_js(b)}) orthonormal with Gram-Schmidt.", f"Turn ({_js(a)}) and ({_js(b)}) into two unit vectors at right angles.", "Write Gram-Schmidt in C."], "stdio.h math.h",
+            ["Scale the first vector to length 1.", "Measure how much of the second vector points along it.", "Subtract that part.", "Scale what remains to length 1."], code,
+            f"The first vector only changes its length, from {la:.4f} to 1. The second one has the share {s:.4f} along the first, and removing it leaves exactly the part at right angles. The dot product of the results is therefore 0. If both vectors pointed the same way, nothing would remain, so the method needs independent vectors.",
+            "", f"({_jf(q1, 4)})\n({_jf(q2, 4)})\ndot product 0.0000\n")
+
+
+def _pca_data(R):
+    n, k, angle = R.randint(5, 8), R.choice([1, 2, -1, 0.5]), R.randint(2, 6)
+    return [(v := R.randint(0, 12), round(20 + k * v) + R.randint(-angle // 2, angle // 2)) for _ in range(n)]
+
+
+def dr_pca(R):
+    p = _pca_data(R)
+    n = len(p)
+    mx, my = sum(a for a, _ in p) / n, sum(b for _, b in p) / n
+    xx = xy = yy = 0.0
+    for a, b in p:
+        xx += (a - mx) * (a - mx) / n
+        xy += (a - mx) * (b - my) / n
+        yy += (b - my) * (b - my) / n
+    if abs(xy) < 0.1 or len(set(p)) < n:
+        return None
+    root = math.sqrt((xx - yy) * (xx - yy) + 4 * xy * xy)
+    big, small = (xx + yy + root) / 2, (xx + yy - root) / 2
+    vx, vy = xy, big - xx
+    ln = math.sqrt(vx * vx + vy * vy)
+    vx, vy = vx / ln, vy / ln
+    if vx < 0:
+        vx, vy = -vx, -vy
+    s = [(a - mx) * vx + (b - my) * vy for a, b in p]
+    if any(abs(t) < 0.0006 for t in s) or abs(vy) < 0.001:
+        return None
+    code = _put(r'''#define N @n@
+
+int main(void) {
+    const double p[N][2] = {@p@};
+    double mx = 0, my = 0, xx = 0, xy = 0, yy = 0;
+    for (int i = 0; i < N; i++) {
+        mx += p[i][0];
+        my += p[i][1];
+    }
+    mx /= N;
+    my /= N;
+    for (int i = 0; i < N; i++) {                   /* the covariance matrix [xx xy; xy yy] */
+        xx += (p[i][0] - mx) * (p[i][0] - mx) / N;
+        xy += (p[i][0] - mx) * (p[i][1] - my) / N;
+        yy += (p[i][1] - my) * (p[i][1] - my) / N;
+    }
+    double big = (xx + yy + sqrt((xx - yy) * (xx - yy) + 4 * xy * xy)) / 2;     /* larger eigenvalue */
+    double vx = xy, vy = big - xx, length = sqrt(vx * vx + vy * vy);
+    if (vx < 0) {
+        length = -length;                           /* choose the direction that points right */
+    }
+    vx /= length;
+    vy /= length;
+    printf("direction (%.3f, %.3f), keeps %.1f%% of the variance\n", vx, vy, 100 * big / (xx + yy));
+    for (int i = 0; i < N; i++) {
+        printf("%.3f%s", (p[i][0] - mx) * vx + (p[i][1] - my) * vy, i < N - 1 ? " " : "\n");
+    }
+    return 0;
+}
+''', n=n, p=", ".join(f"{{{a}, {b}}}" for a, b in p))
+    pts, keep = ", ".join(f"({a}, {b})" for a, b in p), 100 * big / (xx + yy)
+    return ([f"Reduce the points {pts} from two dimensions to one with principal component analysis.", f"Run PCA on {pts} and print the direction, the share of variance it keeps and the new coordinates.", "Write principal component analysis (PCA) for 2D points in C."], "stdio.h math.h",
+            ["Move the points so that their mean is 0.", "Compute the covariance matrix.", "Find the eigenvector of its larger eigenvalue.", "Project every point onto that direction."], code,
+            f"PCA looks for the direction in which the points spread the most. The covariance matrix has the eigenvalues {big:.3f} and {small:.3f}, and the larger one belongs to the direction ({vx:.3f}, {vy:.3f}). Keeping only the position along it replaces two numbers per point by one and still keeps {big:.3f} / {big + small:.3f} = {keep:.1f}% of the variance. The opposite direction would be just as right, so the program fixes the sign.",
+            "", f"direction ({vx:.3f}, {vy:.3f}), keeps {keep:.1f}% of the variance\n{_jf(s, 3, ' ')}\n")
+
+
+def dr_back(R):
+    p = _pca_data(R)
+    n = len(p)
+    mx, my = sum(a for a, _ in p) / n, sum(b for _, b in p) / n
+    vx, vy = R.choice([(0.6, 0.8), (0.8, 0.6), (0.6, -0.8), (0.8, -0.6)])
+    out, err = "", 0.0
+    first = None
+    for a, b in p:
+        t = (a - mx) * vx + (b - my) * vy
+        x, y = mx + t * vx, my + t * vy
+        first = first or (t, x, y)
+        err += (a - x) * (a - x) + (b - y) * (b - y)
+        if min(abs(t), abs(x), abs(y)) < 0.006:
+            return None
+        out += f"({a}, {b}) -> {t:.2f} -> ({x:.2f}, {y:.2f})\n"
+    if len(set(p)) < n:
+        return None
+    code = _put(r'''#define N @n@
+
+int main(void) {
+    const double p[N][2] = {@p@};
+    const double vx = @vx@, vy = @vy@;              /* a direction of length 1 */
+    double mx = 0, my = 0, lost = 0;
+    for (int i = 0; i < N; i++) {
+        mx += p[i][0];
+        my += p[i][1];
+    }
+    mx /= N;
+    my /= N;
+    for (int i = 0; i < N; i++) {
+        double t = (p[i][0] - mx) * vx + (p[i][1] - my) * vy;   /* two numbers become one */
+        double x = mx + t * vx, y = my + t * vy;                /* and back again */
+        printf("(%g, %g) -> %.2f -> (%.2f, %.2f)\n", p[i][0], p[i][1], t, x, y);
+        lost += (p[i][0] - x) * (p[i][0] - x) + (p[i][1] - y) * (p[i][1] - y);
+    }
+    printf("mean squared error %.3f\n", lost / N);
+    return 0;
+}
+''', n=n, p=", ".join(f"{{{a}, {b}}}" for a, b in p), vx=vx, vy=vy)
+    pts = ", ".join(f"({a}, {b})" for a, b in p)
+    return ([f"Project {pts} onto the direction ({vx}, {vy}) through their mean, rebuild the points and print the mean squared error.", f"Compress {pts} to one number each along ({vx}, {vy}) and measure what is lost.", "Project points onto a line and reconstruct them in C."], "stdio.h",
+            ["Compute the mean.", "Take the dot product of each centered point with the direction.", "Go back from the mean by that amount along the direction.", "Average the squared distances to the original points."], code,
+            f"The first point ({p[0][0]}, {p[0][1]}) becomes the single number {first[0]:.2f}, and going back gives ({first[1]:.2f}, {first[2]:.2f}). What is lost is the distance to the line, on average {err / n:.3f} when squared. PCA chooses exactly the direction for which this error is smallest, so any other direction, like the one given here, can only lose as much or more.",
+            "", out + f"mean squared error {err / n:.3f}\n")
+
+
+def dr_random(R):
+    n, d, k = R.randint(3, 4), R.choice([8, 10, 12]), R.choice([3, 4])
+    x = [[R.randint(0, 9) for _ in range(d)] for _ in range(n)]
+    seed, s = R.randint(1, 9999), 0
+    s = seed
+    sign = []
+    for _ in range(k):
+        row = []
+        for _ in range(d):
+            s = (s * 1664525 + 1013904223) & 0xFFFFFFFF
+            row.append(1 if s >> 31 else -1)
+        sign.append(row)
+    y = [[sum(a * b for a, b in zip(r, v)) for r in sign] for v in x]
+    dist = lambda a, b: math.sqrt(sum((p - q) ** 2 for p, q in zip(a, b)))
+    out = "".join(f"rows {i} and {j}: {dist(x[i], x[j]):.2f} before, {math.sqrt(sum((p - q) ** 2 for p, q in zip(y[i], y[j])) / k):.2f} after\n" for i in range(n) for j in range(i + 1, n))
+    code = _put(r'''#define N @n@
+#define D @d@
+#define K @k@
+
+double apart(const int *a, const int *b, int n) {
+    double sum = 0;
+    for (int i = 0; i < n; i++) {
+        sum += (a[i] - b[i]) * (a[i] - b[i]);
+    }
+    return sqrt(sum);
+}
+
+int main(void) {
+    const int x[N][D] = {
+@rows@
+    };
+    unsigned state = @seed@;
+    int y[N][K] = {{0}};
+    for (int k = 0; k < K; k++) {                   /* one random row of +1 and -1 per new number */
+        for (int d = 0; d < D; d++) {
+            state = state * 1664525u + 1013904223u;
+            int sign = state >> 31 ? 1 : -1;
+            for (int i = 0; i < N; i++) {
+                y[i][k] += sign * x[i][d];
+            }
+        }
+    }
+    for (int i = 0; i < N; i++) {
+        for (int j = i + 1; j < N; j++) {
+            printf("rows %d and %d: %.2f before, %.2f after\n", i, j, apart(x[i], x[j], D), apart(y[i], y[j], K) / sqrt(K));
+        }
+    }
+    return 0;
+}
+''', n=n, d=d, k=k, rows=_grid(x), seed=seed)
+    return ([f"Reduce {n} rows of {d} numbers to {k} numbers each with a random projection (seed {seed}) and compare the distances. Rows: {'; '.join(_js(r, ' ') for r in x)}", f"Shrink {d} dimensions to {k} with random signs and check how well distances survive.", "Write a random projection in C."], "stdio.h math.h",
+            ["Draw a random sign for every pair of old and new dimension.", "Add up the old values with these signs.", "Divide distances by the square root of the new dimension.", "Compare the distances before and after."], code,
+            f"Unlike PCA, a random projection does not look at the data at all. Each new number is a sum of all {d} old ones with random signs, and on average the squared distances stay the same after dividing by {k}. With only {k} new dimensions the single distances still scatter quite a bit, as the output shows, and more dimensions make them steadier. It is popular for very wide data because it is so cheap.", "", out)
+
+
+def dr_select(R):
+    n, d = R.randint(4, 6), R.randint(4, 6)
+    x = [[R.randint(0, R.choice([2, 5, 20])) for _ in range(d)] for _ in range(n)]
+    flat = R.randrange(d)
+    for r in x:
+        r[flat] = x[0][flat]
+    k = R.randint(2, d - 2)
+    var = []
+    for j in range(d):
+        m, s = sum(r[j] for r in x) / n, 0.0
+        for r in x:
+            s += (r[j] - m) * (r[j] - m) / n
+        var.append(s)
+    if len({round(v, 6) for v in var}) < d:
+        return None
+    best = sorted(sorted(range(d), key=lambda j: -var[j])[:k])
+    out = "variances " + _jf(var, 2, " ") + "\nkept columns " + _js(best, " ") + "\n" + "".join(_js((r[j] for j in best), " ") + "\n" for r in x)
+    code = _put(r'''#define ROWS @n@
+#define COLS @d@
+#define KEEP @k@
+
+int main(void) {
+    const int x[ROWS][COLS] = {
+@rows@
+    };
+    double var[COLS] = {0};
+    int kept[COLS] = {0};
+    printf("variances");
+    for (int c = 0; c < COLS; c++) {
+        double mean = 0;
+        for (int r = 0; r < ROWS; r++) {
+            mean += (double)x[r][c];
+        }
+        mean /= ROWS;
+        for (int r = 0; r < ROWS; r++) {
+            var[c] += (x[r][c] - mean) * (x[r][c] - mean) / ROWS;
+        }
+        printf(" %.2f", var[c]);
+    }
+    for (int k = 0; k < KEEP; k++) {                /* mark the column with the largest variance left */
+        int best = -1;
+        for (int c = 0; c < COLS; c++) {
+            if (!kept[c] && (best < 0 || var[c] > var[best])) {
+                best = c;
+            }
+        }
+        kept[best] = 1;
+    }
+    printf("\nkept columns");
+    for (int c = 0; c < COLS; c++) {
+        if (kept[c]) {
+            printf(" %d", c);
+        }
+    }
+    printf("\n");
+    for (int r = 0; r < ROWS; r++) {
+        for (int c = 0, first = 1; c < COLS; c++) {
+            if (kept[c]) {
+                printf(first ? "%d" : " %d", x[r][c]);
+                first = 0;
+            }
+        }
+        printf("\n");
+    }
+    return 0;
+}
+''', n=n, d=d, k=k, rows=_grid(x))
+    return ([f"Keep the {k} columns with the largest variance of the rows {'; '.join(_js(r, ' ') for r in x)}.", f"Reduce a table of {d} columns to {k} by dropping the columns that vary least: {'; '.join(_js(r, ' ') for r in x)}", "Select features by variance in C."], "stdio.h",
+            ["Compute the variance of every column.", f"Mark the {k} largest ones.", "Print only the marked columns."], code,
+            f"A column that hardly changes cannot tell the rows apart. Column {flat} holds the same value everywhere, so its variance is 0 and it is dropped first. The columns {_and(best)} vary the most and stay. This keeps the original columns, which are easy to understand, while PCA mixes them into new ones. The columns should have comparable units, because larger numbers have larger variances.", "", out)
+
+
+LINEAR_KINDS = [(la_solve, 7), (la_det, 5), (la_inverse, 5), (la_vectors, 5), (la_eigen2, 4), (la_power, 4), (la_lu, 4), (la_rank, 3), (la_ortho, 3), (dr_pca, 9), (dr_back, 5), (dr_random, 4), (dr_select, 5)]
+
+LINEAR_QA = [   # (wordings, the last one kept for the test; answer; entries for ask_wordings())
+    (["What is Gaussian elimination?", "Why does Gaussian elimination swap rows?", "How do I solve several linear equations with a program?"],
+     "Gaussian elimination subtracts multiples of one equation from the others until the matrix is a triangle. The last equation then has one unknown, and the rest follow from bottom to top. Rows are swapped so that the largest entry of a column becomes the pivot, which avoids dividing by 0 and keeps rounding errors small.",
+     "@N Gaussian elimination // a pivot in elimination @V solve linear equations in C // write Gaussian elimination in C"),
+    (["What does the determinant of a matrix tell me?", "When does a matrix have no inverse?", "What does a determinant of 0 mean?"],
+     "The determinant tells by which factor a matrix scales areas or volumes. If it is 0, the matrix flattens space, its rows depend on each other and it has no inverse, so a system of equations has no solution or infinitely many. For a 2 x 2 matrix it is a * d - b * c.",
+     "@N the determinant of a matrix // the inverse of a matrix @V compute a determinant in C // invert a matrix in C"),
+    (["What is the difference between a dot product and a cross product?", "What does a dot product of 0 mean?", "Which product of two vectors gives a vector again?"],
+     "The dot product multiplies matching entries and adds them up, so it gives one number. It is 0 when the vectors are at right angles. The cross product exists for 3D vectors and gives a vector at right angles to both, whose length is the area of the parallelogram between them.",
+     "@N the dot product // the cross product @D the dot product ~ the cross product @V compute a cross product in C"),
+    (["What is an eigenvector?", "What do eigenvalues tell me?", "Which vectors keep their direction when a matrix is applied?"],
+     "An eigenvector of a matrix keeps its direction when the matrix is applied, and the eigenvalue is the factor by which it is stretched. A symmetric matrix has eigenvectors at right angles to each other. They are used to find main directions in data, stable states of processes and natural frequencies.",
+     "@N an eigenvector // an eigenvalue @D an eigenvalue ~ an eigenvector @V compute eigenvalues in C // write power iteration in C"),
+    (["What is principal component analysis?", "How does PCA reduce dimensions?", "Which directions does PCA keep?"],
+     "Principal component analysis finds the directions in which data spreads the most. Subtract the mean, compute the covariance matrix and take its eigenvectors with the largest eigenvalues. Projecting onto the first few of them describes each point with fewer numbers while keeping most of the variance. Scale the columns first if their units differ.",
+     "@N principal component analysis // a principal component @V write PCA in C // reduce two dimensions to one"),
+    (["What is dimensionality reduction?", "Why reduce the number of dimensions?", "What is lost when dimensions are reduced?"],
+     "Dimensionality reduction describes data with fewer numbers per item, which saves memory, speeds up other methods and makes plots possible. One way is to keep some of the columns, another is to build new ones, as PCA does. Some detail is always lost, unless the dropped numbers could be computed from the others.",
+     "@N dimensionality reduction // the curse of dimensionality @D feature selection ~ PCA @V reduce the dimensions of data in C"),
+    (["What is explained variance?", "How many principal components should I keep?", "What does 95% explained variance mean?"],
+     "Each principal component carries a share of the total variance: its eigenvalue divided by the sum of all eigenvalues. Adding up the shares of the kept components gives the explained variance. A common choice is to keep as many as are needed for 90 or 95 percent. The right number depends on what the data is used for.",
+     "@N explained variance @V choose the number of principal components"),
+    (["What is a random projection?", "Can random numbers reduce dimensions?", "How does a random projection differ from PCA?"],
+     "A random projection multiplies the data by a matrix of random signs with fewer rows than the data has dimensions. Distances between points stay about the same, and better so with more output dimensions. It never looks at the data, so it is fast and simple, while PCA studies the data and keeps more variance with the same number of dimensions.",
+     "@N a random projection @D PCA ~ a random projection @V write a random projection in C"),
+    (["What is an LU decomposition?", "Why split a matrix into L and U?", "When is LU better than plain elimination?"],
+     "An LU decomposition writes a matrix as a lower triangle L times an upper triangle U. U is what elimination leaves, and L stores the factors that were used. After this work is done once, each new right side needs only two quick substitutions. The product of the diagonal of U is the determinant, up to the sign if rows were swapped.",
+     "@N an LU decomposition @V write an LU decomposition in C"),
+    (["What is the rank of a matrix?", "How do I count independent rows?", "What does a low rank tell me?"],
+     "The rank is the number of rows that cannot be built from the others, and it is the same for columns. Elimination finds it by counting the pivots. A rank below the number of unknowns means that a system has no single solution, and a low rank also means that the data can be stored with fewer numbers.",
+     "@N the rank of a matrix @V compute the rank of a matrix in C"),
+]
+
+
+def make_linear(seed, tests, taken):
+    """Linear algebra and dimensionality reduction: (documents, test items, checks to run)."""
+    return make_area(seed, 421, "linear", LINEAR_KINDS, LINEAR_QA, 2600, 110, 14, tests, taken)
+
+
+# ----------------------------------------------------------------------------- Fourier, Laplace and z transforms and their variants
+# Written for this dataset with made-up signals. Python repeats every calculation, so the output is known.
+_TIDY = r'''double tidy(double x) {                             /* print tiny rounding errors as 0 */
+    return fabs(x) < 5e-4 ? 0 : x;
+}
+'''
+
+
+def _t0(v, eps=5e-4):
+    return 0.0 if abs(v) < eps else v
+
+
+def _one(s):
+    """1s -> s, 1z^-1 -> z^-1, 1 sin -> sin."""
+    return re.sub(r"(?<![\d.^])1 ?(?=s\b|z\^|sin\(|y\[)", "", s)
+
+
+def _dft(x, sign=-1):
+    n = len(x)
+    return [sum(v * cmath.exp(sign * 2j * math.pi * k * i / n) for i, v in enumerate(x)) for k in range(n)]
+
+
+def _near(vals, d=3):
+    """True if a value is so close to a rounding border that C and Python could print it differently."""
+    return any(abs(abs(v) * 10 ** d % 1 - 0.5) < 1e-6 for v in vals) or any(1e-7 < abs(v) < 6e-4 for v in vals)
+
+
+def _signal(R, n):
+    kind = R.randrange(3)
+    if kind == 0:
+        return [R.randint(-5, 9) for _ in range(n)]
+    if kind == 1:
+        a = R.randint(1, 6)
+        return [a if i < n // 2 else R.choice([-a, 0]) for i in range(n)] if R.random() < 0.6 else [a if i == 0 else 0 for i in range(n)]
+    p = [R.randint(-4, 6) for _ in range(R.choice([2, 4]))]
+    return [p[i % len(p)] for i in range(n)]
+
+
+def _polar_note(x, X):
+    n = len(x)
+    s = f"Bin 0 is the sum of all samples, {sum(x)}, which is {n} times the average. "
+    top = max(range(1, n // 2 + 1), key=lambda k: round(abs(X[k]), 6))
+    if abs(X[top]) > 1e-6:
+        s += f"Among the others up to bin {n // 2}, bin {top} is the strongest with {abs(X[top]):.3f}, " + (f"so a wave with {top} period{'s' if top > 1 else ''} in the {n} samples stands out. " if sum(abs(abs(X[top]) - abs(v)) < 1e-6 for v in X[1:n // 2 + 1]) == 1 else "and it shares this value with another bin. ")
+    else:
+        s += "All other bins are 0, because the signal is constant. "
+    return s
+
+
+def tf_dft(R):
+    n = R.choice([4, 5, 6, 8, 8])
+    x = _signal(R, n)
+    X = _dft(x)
+    if _near([v for c in X for v in (c.real, c.imag, abs(c))]) or not any(x):
+        return None
+    code = _put(r'''#define N @n@
+
+@tidy@
+int main(void) {
+    const double x[N] = {@x@}, turn = 2 * acos(-1) / N;
+    for (int k = 0; k < N; k++) {
+        double re = 0, im = 0;
+        for (int i = 0; i < N; i++) {               /* compare the signal with k waves */
+            re += x[i] * cos(turn * k * i);
+            im -= x[i] * sin(turn * k * i);
+        }
+        printf("bin %d: %.3f %+.3fi, size %.3f\n", k, tidy(re), tidy(im), tidy(sqrt(re * re + im * im)));
+    }
+    return 0;
+}
+''', n=n, x=_js(x), tidy=_TIDY)
+    return ([f"Compute the discrete Fourier transform of {_js(x)} and print every bin with its size.", f"Print the real part, the imaginary part and the size of each DFT bin of {_js(x)}.", "Write a discrete Fourier transform (DFT) in C."], "stdio.h math.h",
+            ["For every bin k, take a cosine and a sine with k periods.", "Multiply the samples by them and add up.", "Print both sums and the size of the pair."], code,
+            f"Each bin measures how much of one frequency is in the signal. {_polar_note(x, X)}For real samples the upper half mirrors the lower half with the sign of the imaginary part flipped. The two loops need {n} * {n} = {n * n} steps, and the fast Fourier transform gives the same result with far fewer for long signals.",
+            "", "".join(f"bin {k}: {_t0(c.real):.3f} {_t0(c.imag):+.3f}i, size {_t0(abs(c)):.3f}\n" for k, c in enumerate(X)))
+
+
+def tf_fft(R):
+    n = R.choice([4, 8, 8, 16])
+    x = _signal(R, n)
+    X = _dft(x)
+    if _near([v for c in X for v in (c.real, c.imag)]) or not any(x):
+        return None
+    lg = n.bit_length() - 1
+    body = r'''void fft(double complex *a, int n) {                /* n must be a power of two */
+    if (n == 1) {
+        return;
+    }
+    double complex even[N / 2], odd[N / 2];
+    for (int i = 0; i < n / 2; i++) {
+        even[i] = a[2 * i];
+        odd[i] = a[2 * i + 1];
+    }
+    fft(even, n / 2);
+    fft(odd, n / 2);
+    for (int k = 0; k < n / 2; k++) {
+        double angle = -2 * acos(-1) * k / n;
+        double complex turned = (cos(angle) + sin(angle) * I) * odd[k];
+        a[k] = even[k] + turned;
+        a[k + n / 2] = even[k] - turned;
+    }
+}
+''' if R.random() < 0.5 else r'''void fft(double complex *a, int n) {                /* n must be a power of two */
+    for (int i = 1, j = 0; i < n; i++) {            /* reorder: j is i with its bits reversed */
+        int bit = n / 2;
+        while (j & bit) {
+            j ^= bit;
+            bit /= 2;
+        }
+        j ^= bit;
+        if (i < j) {
+            double complex t = a[i];
+            a[i] = a[j];
+            a[j] = t;
+        }
+    }
+    for (int len = 2; len <= n; len *= 2) {         /* join pairs of blocks */
+        for (int start = 0; start < n; start += len) {
+            for (int k = 0; k < len / 2; k++) {
+                double angle = -2 * acos(-1) * k / len;
+                double complex p = a[start + k];
+                double complex q = (cos(angle) + sin(angle) * I) * a[start + k + len / 2];
+                a[start + k] = p + q;
+                a[start + k + len / 2] = p - q;
+            }
+        }
+    }
+}
+'''
+    rec = "even[N" in body
+    code = _put(r'''#define N @n@
+
+@tidy@
+@body@
+int main(void) {
+    double complex a[N] = {@x@};
+    fft(a, N);
+    for (int k = 0; k < N; k++) {
+        printf("%d: %.3f %+.3fi\n", k, tidy(creal(a[k])), tidy(cimag(a[k])));
+    }
+    return 0;
+}
+''', n=n, x=_js(x), tidy=_TIDY, body=body)
+    how = "recursive" if rec else "iterative"
+    return ([f"Compute the fast Fourier transform of {_js(x)} with a{'n' if not rec else ''} {how} radix-2 FFT.", f"Run an FFT on the {n} samples {_js(x)}.", f"Write a{'n' if not rec else ''} {how} FFT in C.", "Write a fast Fourier transform in C."], "stdio.h math.h complex.h",
+            ["Split the samples into those at even and at odd positions.", "Transform both halves with the same function.", "Turn the odd results and join the halves."] if rec else ["Swap the samples into bit-reversed order.", "Join blocks of 1 to blocks of 2, then 4, and so on.", "Turn the second half of each block before adding and subtracting it."], code,
+            f"A transform of length n can be built from two transforms of half the length, and each pair of results costs one multiplication. Halving {n} samples takes {lg} rounds, so the work is about {n} * {lg} = {n * lg} steps instead of {n * n}. " + ("The recursion copies the halves into small arrays, which is easy to follow. " if rec else "The reordering puts every sample where the recursion would have moved it, so no extra array is needed. ") + f"Bin 0 is again the sum of the samples, {sum(x)}. The length must be a power of two, so other lengths are filled up with zeros.",
+            "", "".join(f"{k}: {_t0(c.real):.3f} {_t0(c.imag):+.3f}i\n" for k, c in enumerate(X)))
+
+
+def tf_filter(R):
+    n, keep = R.choice([8, 10, 12]), R.choice([1, 1, 2])
+    base, noise = R.randint(5, 20), R.randint(1, 4)
+    x = [base + round(6 * math.sin(2 * math.pi * i / n)) + (noise if i % 2 else -noise) for i in range(n)]
+    X = _dft(x)
+    Y = [c if min(k, n - k) <= keep else 0 for k, c in enumerate(X)]
+    y = [v.real / n for v in _dft(Y, 1)]
+    if _near(y, 2):
+        return None
+    code = _put(r'''#define N @n@
+#define KEEP @keep@                                      /* highest frequency that stays */
+
+int main(void) {
+    const double x[N] = {@x@}, turn = 2 * acos(-1) / N;
+    double complex bin[N];
+    for (int k = 0; k < N; k++) {
+        bin[k] = 0;
+        for (int i = 0; i < N; i++) {
+            bin[k] += x[i] * cexp(-I * turn * k * i);
+        }
+        int frequency = k < N - k ? k : N - k;      /* the upper bins mirror the lower ones */
+        if (frequency > KEEP) {
+            bin[k] = 0;
+        }
+    }
+    for (int i = 0; i < N; i++) {                   /* the inverse transform */
+        double complex sum = 0;
+        for (int k = 0; k < N; k++) {
+            sum += bin[k] * cexp(I * turn * k * i);
+        }
+        printf("%g -> %.2f\n", x[i], creal(sum) / N);
+    }
+    return 0;
+}
+''', n=n, keep=keep, x=_js(x))
+    return ([f"Smooth the samples {_js(x)} by removing all frequencies above {keep} with the Fourier transform.", f"Low-pass filter {_js(x)} in the frequency domain, keep bins up to {keep} and transform back.", "Filter a signal with the DFT and its inverse in C."], "stdio.h math.h complex.h",
+            ["Transform the samples.", f"Set every bin above frequency {keep} to 0, including its mirror bin.", "Transform back with the opposite sign.", "Divide by the number of samples."], code,
+            f"Fast changes from one sample to the next live in the high bins, and the slow shape in the low ones. After the bins above {keep} are cleared, the inverse transform rebuilds only the slow part, so the zigzag of about {noise} up and down is gone. The mirror bins must be cleared too, otherwise the result would not be real. The first sample changes from {x[0]} to {y[0]:.2f}.",
+            "", "".join(f"{a} -> {b:.2f}\n" for a, b in zip(x, y)))
+
+
+def tf_dct(R):
+    n = R.choice([4, 6, 8, 8])
+    keep = R.randint(2, n // 2)
+    s, d = R.randint(5, 60), R.randint(-6, 8)
+    x = [s + d * i + R.randint(-2, 2) for i in range(n)]
+    c = [sum(v * math.cos(math.pi * (i + 0.5) * k / n) for i, v in enumerate(x)) * math.sqrt((1 if k == 0 else 2) / n) for k in range(n)]
+    y = [sum(c[k] * math.sqrt((1 if k == 0 else 2) / n) * math.cos(math.pi * (i + 0.5) * k / n) for k in range(keep)) for i in range(n)]
+    if _near(c, 2) or _near(y, 1) or any(abs(v) < 0.006 for v in c) or any(abs(v) < 0.06 for v in y):
+        return None
+    share = 100 * sum(v * v for v in c[:keep]) / sum(v * v for v in c)
+    code = _put(r'''#define N @n@
+#define KEEP @keep@
+
+double wave(int k, int i) {                         /* cosine number k at sample i */
+    return sqrt((k ? 2.0 : 1.0) / N) * cos(acos(-1) * (i + 0.5) * k / N);
+}
+
+int main(void) {
+    const double x[N] = {@x@};
+    double c[N] = {0};
+    printf("coefficients");
+    for (int k = 0; k < N; k++) {
+        for (int i = 0; i < N; i++) {
+            c[k] += x[i] * wave(k, i);
+        }
+        printf(" %.2f", c[k]);
+    }
+    printf("\nrebuilt from %d", KEEP);
+    for (int i = 0; i < N; i++) {
+        double sum = 0;
+        for (int k = 0; k < KEEP; k++) {
+            sum += c[k] * wave(k, i);
+        }
+        printf(" %.1f", sum);
+    }
+    printf("\n");
+    return 0;
+}
+''', n=n, keep=keep, x=_js(x))
+    return ([f"Compute the discrete cosine transform of {_js(x)} and rebuild the samples from the first {keep} coefficients.", f"Compress {_js(x)} with a DCT that keeps {keep} of {n} coefficients.", "Write a discrete cosine transform (DCT) in C."], "stdio.h math.h",
+            ["Multiply the samples by cosines of rising frequency and add up.", "Scale the sums so that the inverse uses the same waves.", f"Rebuild the samples from the first {keep} coefficients."], code,
+            f"The cosine transform uses only real numbers, and for smooth samples most of the energy lands in the first coefficients: here {keep} of {n} hold {share:.2f}% of it. The rebuilt values are therefore close to the originals, although {n - keep} numbers were dropped. This is the reason why it is used to compress sound and pictures. Keeping all {n} coefficients would give the samples back exactly.",
+            "", f"coefficients {_jf(c, 2, ' ')}\nrebuilt from {keep} {_jf(y, 1, ' ')}\n")
+
+
+def tf_stft(R):
+    w = R.choice([8, 8, 16])
+    frames = R.randint(2, 4)
+    fs = [R.randint(1, w // 2 - 1) for _ in range(frames)]
+    if len(set(fs)) == 1:
+        return None
+    hann = R.random() < 0.5
+    out = ""
+    for f, k0 in enumerate(fs):
+        s = [math.sin(2 * math.pi * k0 * i / w) * (0.5 - 0.5 * math.cos(2 * math.pi * i / w) if hann else 1) for i in range(w)]
+        m = [abs(v) for v in _dft(s)[:w // 2 + 1]]
+        b = max(range(len(m)), key=lambda k: m[k])
+        if sorted(m)[-1] - sorted(m)[-2] < 1e-3 or _near([m[b]], 2):
+            return None
+        out += f"frame {f}: strongest bin {b}, size {m[b]:.2f}\n"
+    code = _put(r'''#define WIDTH @w@
+#define FRAMES @f@
+
+int main(void) {
+    const int waves[FRAMES] = {@fs@};                /* periods per frame: the tone changes */
+    const double turn = 2 * acos(-1) / WIDTH;
+    double signal[FRAMES * WIDTH];
+    for (int i = 0; i < FRAMES * WIDTH; i++) {
+        signal[i] = sin(turn * waves[i / WIDTH] * (i % WIDTH));
+    }
+    for (int f = 0; f < FRAMES; f++) {
+        int best = 0;
+        double most = -1;
+        for (int k = 0; k <= WIDTH / 2; k++) {
+            double re = 0, im = 0;
+            for (int i = 0; i < WIDTH; i++) {
+@win@
+                re += v * cos(turn * k * i);
+                im -= v * sin(turn * k * i);
+            }
+            double size = sqrt(re * re + im * im);
+            if (size > most) {
+                most = size;
+                best = k;
+            }
+        }
+        printf("frame %d: strongest bin %d, size %.2f\n", f, best, most);
+    }
+    return 0;
+}
+''', w=w, f=frames, fs=_js(fs), win="                double fade = 0.5 - 0.5 * cos(turn * i);    /* soft edges */\n                double v = signal[f * WIDTH + i] * fade;" if hann else "                double v = signal[f * WIDTH + i];")
+    return ([f"Find the strongest frequency in each of {frames} frames of {w} samples with a short-time Fourier transform{' and a Hann window' if hann else ''}. The tones have {_and(fs)} periods per frame.", f"Follow a tone that changes from frame to frame ({_js(fs)} periods per {w} samples) with a short-time DFT.", "Write a short-time Fourier transform in C."], "stdio.h math.h",
+            ["Build a signal whose tone changes from frame to frame.", "Cut it into frames" + (" and fade their edges." if hann else "."), "Transform every frame on its own.", "Print the strongest bin of each frame."], code,
+            f"One transform of the whole signal would show all tones at once, but not when they occur. Cutting the signal into frames adds the time: frame 0 peaks at bin {fs[0]} and frame 1 at bin {fs[1]}. " + ("The Hann window fades every frame in and out, which halves the peak from " + f"{w / 2:.0f} to {w / 4:.0f} but keeps a tone that does not fit the frame from leaking into distant bins. " if hann else "The tones fit the frames exactly, so no window is needed here. ") + "Longer frames separate frequencies better, shorter frames show the time more exactly.", "", out)
+
+
+def tf_dft2(R):
+    n = 4
+    kind = R.randrange(3)
+    a, b = R.randint(1, 9), R.randint(0, 4)
+    m = [[a if c % 2 else b for c in range(n)] for r in range(n)] if kind == 0 else [[a if (r + c) % 2 else b for c in range(n)] for r in range(n)] if kind == 1 else [[R.randint(0, 9) for _ in range(n)] for _ in range(n)]
+    if a == b:
+        return None
+    rows = [_dft(r) for r in m]
+    X = [[0] * n for _ in range(n)]
+    for c in range(n):
+        for r, v in enumerate(_dft([rows[r][c] for r in range(n)])):
+            X[r][c] = abs(v)
+    if _near([v for r in X for v in r], 2) or any(1e-7 < v < 0.006 for r in X for v in r):
+        return None
+    code = _put(r'''#define N 4
+
+void dft(double complex *v, int step) {             /* transforms N values that lie step apart */
+    double complex out[N];
+    for (int k = 0; k < N; k++) {
+        out[k] = 0;
+        for (int i = 0; i < N; i++) {
+            out[k] += v[i * step] * cexp(-2 * I * acos(-1) * k * i / N);
+        }
+    }
+    for (int k = 0; k < N; k++) {
+        v[k * step] = out[k];
+    }
+}
+
+int main(void) {
+    double complex a[N][N] = {
+@rows@
+    };
+    for (int r = 0; r < N; r++) {
+        dft(a[r], 1);                               /* along the row */
+    }
+    for (int c = 0; c < N; c++) {
+        dft(&a[0][c], N);                           /* down the column */
+    }
+    for (int r = 0; r < N; r++) {
+        for (int c = 0; c < N; c++) {
+            printf("%8.2f", cabs(a[r][c]));
+        }
+        printf("\n");
+    }
+    return 0;
+}
+''', rows=_grid(m))
+    note = {0: f"The picture has vertical stripes, so all energy sits in the top row: the sum at the left and one bin for a change at every column.", 1: "The picture is a checkerboard, which changes at every step in both directions, so apart from the sum only the bin at row 2, column 2 is not 0.", 2: "The top left value is the sum of all pixels. Values further right stand for faster changes along the rows, and values further down for faster changes along the columns."}[kind]
+    return ([f"Compute the 2D Fourier transform of the 4 x 4 image {'; '.join(_js(r, ' ') for r in m)} and print the sizes.", f"Print the magnitudes of the 2D DFT of the rows {'; '.join(_js(r, ' ') for r in m)}.", "Write a 2D discrete Fourier transform in C."], "stdio.h math.h complex.h",
+            ["Transform every row.", "Transform every column of the result.", "Print the size of each value."], code,
+            f"A 2D transform is a 1D transform along the rows followed by one down the columns, so a single function with a step size is enough. {note} The sum here is {sum(map(sum, m))}.", "", "".join("".join(f"{v if v > 1e-7 else 0:8.2f}" for v in r) + "\n" for r in X))
+
+
+def tf_conv(R):
+    a, b = [R.randint(-3, 9) for _ in range(R.randint(3, 5))], [R.randint(-3, 5) for _ in range(R.randint(2, 3))]
+    n = len(a) + len(b) - 1
+    out = [sum(a[i] * b[k - i] for i in range(len(a)) if 0 <= k - i < len(b)) for k in range(n)]
+    if not any(a) or not any(b):
+        return None
+    code = _put(r'''#define A @la@
+#define B @lb@
+#define N (A + B - 1)                               /* length of the result */
+
+int main(void) {
+    const double a[N] = {@a@}, b[N] = {@b@};          /* the rest is filled with zeros */
+    const double turn = 2 * acos(-1) / N;
+    double complex product[N];
+    for (int k = 0; k < N; k++) {
+        double complex p = 0, q = 0;
+        for (int i = 0; i < N; i++) {
+            p += a[i] * cexp(-I * turn * k * i);
+            q += b[i] * cexp(-I * turn * k * i);
+        }
+        product[k] = p * q;                         /* one multiplication per bin */
+    }
+    for (int i = 0; i < N; i++) {
+        double complex sum = 0;
+        for (int k = 0; k < N; k++) {
+            sum += product[k] * cexp(I * turn * k * i);
+        }
+        printf("%ld%s", lround(creal(sum) / N), i < N - 1 ? " " : "\n");
+    }
+    return 0;
+}
+''', la=len(a), lb=len(b), a=_js(a), b=_js(b))
+    return ([f"Convolve {_js(a)} with {_js(b)} by multiplying their Fourier transforms.", f"Compute the convolution of ({_js(a)}) and ({_js(b)}) through the frequency domain.", "Use the convolution theorem in C."], "stdio.h math.h complex.h",
+            [f"Fill both sequences with zeros up to {n} values.", "Transform both.", "Multiply them bin by bin.", "Transform back, divide by the length and round."], code,
+            f"Convolution in time is the same as multiplication in frequency. The first result is {a[0]} * {b[0]} = {out[0]} and the last one {a[-1]} * {b[-1]} = {out[-1]}. The zeros at the end matter: without them the transform treats the signals as repeating, and the tail would be added to the start. Together with an FFT this is much faster than the direct sum when both sequences are long.", "", _js(out, " ") + "\n")
+
+
+def tf_goertzel(R):
+    n = R.choice([20, 24, 32, 40])
+    tones = R.sample(range(1, n // 2), 2)
+    amp = [R.randint(1, 5) for _ in range(2)]
+    ask = [tones[0], R.choice([tones[1], R.choice([k for k in range(1, n // 2) if k not in tones])])]
+    out = "".join(f"bin {k}: strength {(amp[tones.index(k)] if k in tones else 0):.2f}\n" for k in ask)
+    code = _put(r'''#define N @n@
+
+double strength(const double *x, int k) {           /* only one bin of the transform */
+    double c = 2 * cos(2 * acos(-1) * k / N), last = 0, before = 0;
+    for (int i = 0; i < N; i++) {
+        double now = x[i] + c * last - before;
+        before = last;
+        last = now;
+    }
+    return sqrt(fabs(last * last + before * before - c * last * before)) * 2 / N;
+}
+
+int main(void) {
+    double x[N];
+    for (int i = 0; i < N; i++) {
+        double t = 2 * acos(-1) * i / N;
+        x[i] = @a@ * sin(@p@ * t) + @b@ * sin(@q@ * t);
+    }
+    printf("bin @k@: strength %.2f\n", strength(x, @k@));
+    printf("bin @m@: strength %.2f\n", strength(x, @m@));
+    return 0;
+}
+''', n=n, a=amp[0], b=amp[1], p=tones[0], q=tones[1], k=ask[0], m=ask[1])
+    return ([f"Measure how strong the tones {ask[0]} and {ask[1]} are in {n} samples of {_one(f'{amp[0]} sin({tones[0]}t) + {amp[1]} sin({tones[1]}t)')} with the Goertzel method.", f"Detect single tones in {n} samples without a full Fourier transform.", "Write the Goertzel algorithm in C."], "stdio.h math.h",
+            ["Keep only the last two values of a running filter.", "Feed all samples through it.", "Compute the strength of the bin from these two values."], code,
+            f"The filter needs one multiplication per sample and two stored numbers, so it suits small controllers that look for a few known tones. Bin {ask[0]} is in the signal with the amplitude {amp[0]}. " + (f"Bin {ask[1]} is also there, with {amp[1]}." if ask[1] in tones else f"Bin {ask[1]} is not in the signal, so its strength is 0.") + " If many bins are needed, a fast Fourier transform is the better choice.", "", out)
+
+
+def tf_haar(R):
+    n = R.choice([4, 8, 8])
+    lv = R.randint(2, 40)
+    x = [lv + R.choice([0, 0, 2, 4, 6]) + (R.choice([0, 16]) if i >= n // 2 else 0) for i in range(n)]
+    a, steps = [float(v) for v in x], []
+    m = n
+    while m > 1:
+        h = [(a[2 * i] + a[2 * i + 1]) / 2 for i in range(m // 2)] + [(a[2 * i] - a[2 * i + 1]) / 2 for i in range(m // 2)]
+        a[:m] = h
+        m //= 2
+        steps.append(" ".join(f"{v:g}" for v in a))
+    if any(abs(v) > 0 and len(f"{v:g}") > 6 for v in a):
+        return None
+    zeros = sum(v == 0 for v in a)
+    code = _put(r'''#define N @n@                                         /* a power of two */
+
+int main(void) {
+    double a[N] = {@x@}, next[N];
+    for (int m = N; m > 1; m /= 2) {
+        for (int i = 0; i < m / 2; i++) {
+            next[i] = (a[2 * i] + a[2 * i + 1]) / 2;            /* average of a pair */
+            next[m / 2 + i] = (a[2 * i] - a[2 * i + 1]) / 2;    /* what the average misses */
+        }
+        for (int i = 0; i < m; i++) {
+            a[i] = next[i];
+        }
+        for (int i = 0; i < N; i++) {
+            printf("%g%s", a[i] + 0.0, i < N - 1 ? " " : "\n");
+        }
+    }
+    return 0;
+}
+''', n=n, x=_js(x))
+    return ([f"Compute the Haar wavelet transform of {_js(x)} and print every level.", f"Split {_js(x)} into averages and differences again and again (Haar transform).", "Write a Haar wavelet transform in C."], "stdio.h",
+            ["Replace each pair by its average and half its difference.", "Store the averages in front of the differences.", "Repeat with the averages until one is left."], code,
+            f"The first number at the end, {a[0]:g}, is the average of all samples, and the others say how the halves, quarters and pairs differ. An average plus and minus its difference gives the pair back, so nothing is lost. " + (f"Here {zeros} of the {n} numbers {'are' if zeros > 1 else 'is'} 0, because neighbors are equal, and that is easy to compress. " if zeros else "") + "Unlike a Fourier transform, it also shows where in the signal a change happens.", "", "\n".join(steps).replace("-0 ", "0 ") + "\n")
+
+
+def tf_walsh(R):
+    n = R.choice([4, 8, 8])
+    x = [R.randint(-4, 9) for _ in range(n)]
+    a, h = list(x), 1
+    while h < n:
+        for s in range(0, n, 2 * h):
+            for i in range(s, s + h):
+                a[i], a[i + h] = a[i] + a[i + h], a[i] - a[i + h]
+        h *= 2
+    code = _put(r'''#define N @n@                                         /* a power of two */
+
+void transform(int *a) {
+    for (int half = 1; half < N; half *= 2) {
+        for (int start = 0; start < N; start += 2 * half) {
+            for (int i = start; i < start + half; i++) {
+                int p = a[i], q = a[i + half];
+                a[i] = p + q;
+                a[i + half] = p - q;
+            }
+        }
+    }
+}
+
+int main(void) {
+    int a[N] = {@x@};
+    transform(a);
+    for (int i = 0; i < N; i++) {
+        printf("%d%s", a[i], i < N - 1 ? " " : "\n");
+    }
+    transform(a);                                   /* the same steps lead back */
+    for (int i = 0; i < N; i++) {
+        printf("%d%s", a[i] / N, i < N - 1 ? " " : "\n");
+    }
+    return 0;
+}
+''', n=n, x=_js(x))
+    return ([f"Compute the Walsh-Hadamard transform of {_js(x)} and transform it back.", f"Run a fast Walsh-Hadamard transform on {_js(x)}.", "Write a Walsh-Hadamard transform in C."], "stdio.h",
+            ["Take pairs of values and replace them by sum and difference.", "Double the distance between the partners and repeat.", "Apply the same steps again and divide by the length."], code,
+            f"This transform compares the signal with patterns of +1 and -1 instead of waves, so it needs only additions and subtractions of whole numbers. The first result, {a[0]}, is the sum of all samples. Applying it twice multiplies everything by {n}, which is why the second pass with a division returns the input.", "", f"{_js(a, ' ')}\n{_js(x, ' ')}\n")
+
+
+def tf_ntt(R):
+    p, g = R.choice([(17, 3), (97, 5), (257, 3), (193, 5)])
+    n = R.choice([4, 8])
+    root = pow(g, (p - 1) // n, p)
+    x = [R.randint(0, min(p - 1, 60)) for _ in range(n)]
+    X = [sum(v * pow(root, i * k, p) for i, v in enumerate(x)) % p for k in range(n)]
+    code = _put(r'''#define N @n@
+#define P @p@                                       /* a prime with N dividing P - 1 */
+
+int power(int base, int e) {
+    int result = 1;
+    for (; e > 0; e /= 2) {
+        if (e % 2) {
+            result = result * base % P;
+        }
+        base = base * base % P;
+    }
+    return result;
+}
+
+void transform(const int *in, int *out, int root) {
+    for (int k = 0; k < N; k++) {
+        int w = power(root, k), factor = 1;
+        out[k] = 0;
+        for (int i = 0; i < N; i++) {
+            out[k] = (out[k] + in[i] * factor) % P;
+            factor = factor * w % P;
+        }
+    }
+}
+
+int main(void) {
+    const int x[N] = {@x@}, root = @root@;             /* root^N is 1 modulo P */
+    int y[N], back[N];
+    transform(x, y, root);
+    transform(y, back, power(root, P - 2));         /* the inverse of the root */
+    for (int i = 0; i < N; i++) {
+        printf("%d%s", y[i], i < N - 1 ? " " : "\n");
+    }
+    for (int i = 0; i < N; i++) {
+        printf("%d%s", back[i] * power(N, P - 2) % P, i < N - 1 ? " " : "\n");
+    }
+    return 0;
+}
+''', n=n, p=p, x=_js(x), root=root)
+    return ([f"Compute the number theoretic transform of {_js(x)} modulo {p} with the root {root}, and transform back.", f"Transform {_js(x)} with whole numbers modulo {p} instead of complex numbers.", "Write a number theoretic transform in C."], "stdio.h",
+            [f"Use a number whose power {n} is 1 modulo {p} in place of the complex wave.", "Add up the values times its powers.", "Go back with the inverse root and divide by the length, all modulo the prime."], code,
+            f"A Fourier transform works wherever there is a number that returns to 1 after exactly {n} multiplications. Modulo {p} the number {root} does that, so all values stay whole and no rounding happens. Division modulo a prime is multiplication by the inverse, which is the power {p} - 2. It is used to multiply long numbers and polynomials exactly, as long as the true results stay below the prime.", "", f"{_js(X, ' ')}\n{_js(x, ' ')}\n")
+
+
+def tf_laplace(R):
+    s = R.choice([1, 2, 3, 4])
+    a = R.randint(1, 5)
+    kind = R.randrange(5)
+    text, c, exact, form = [("1", "1", 1 / s, "1 / s"), ("t", "t", 1 / s ** 2, "1 / s^2"), (f"e^(-{a}t)" if a > 1 else "e^(-t)", f"exp(-{a} * t)", 1 / (s + a), f"1 / (s + {a})"),
+                            (f"sin({a}t)" if a > 1 else "sin(t)", f"sin({a} * t)", a / (s * s + a * a), f"{a} / (s^2 + {a * a})"), (f"cos({a}t)" if a > 1 else "cos(t)", f"cos({a} * t)", s / (s * s + a * a), f"s / (s^2 + {a * a})")][kind]
+    end, n = R.choice([20, 25, 30]), R.choice([20000, 40000])
+    f = [lambda t: 1.0, lambda t: t, lambda t: math.exp(-a * t), lambda t: math.sin(a * t), lambda t: math.cos(a * t)][kind]
+    h, total = end / n, 0.0
+    for i in range(n):
+        t = (i + 0.5) * h
+        total += f(t) * math.exp(-s * t) * h
+    if abs(total * 1e5 % 1 - 0.5) < 1e-4 or f"{total:.5f}" != f"{exact:.5f}":
+        return None
+    code = _put(r'''double f(double t) {
+    @use@return @c@;
+}
+
+int main(void) {
+    const double s = @s@, end = @end@;                  /* e^(-st) is almost 0 after the end */
+    const int steps = @n@;
+    double h = end / steps, sum = 0;
+    for (int i = 0; i < steps; i++) {
+        double t = (i + 0.5) * h;                   /* middle of the strip */
+        sum += f(t) * exp(-s * t) * h;
+    }
+    printf("integral %.5f\nformula  %.5f\n", sum, @form@);
+    return 0;
+}
+''', c=c, s=s, end=end, n=n, use="(void)t;\n    " if kind == 0 else "", form=["1 / s", "1 / (s * s)", f"1 / (s + {a})", f"{a} / (s * s + {a * a})", f"s / (s * s + {a * a})"][kind])
+    return ([f"Compute the Laplace transform of {text} at s = {s} numerically and compare it with the formula.", f"Check that the Laplace transform of {text} is {form} for s = {s}.", "Compute a Laplace transform numerically in C."], "stdio.h math.h",
+            ["Multiply the function by e^(-st).", f"Add up thin strips from 0 to {end}.", "Compare the sum with the known formula."], code,
+            f"The Laplace transform weighs a function of time with a decaying curve and integrates from 0 to infinity. At s = {s} the weight at t = {end} is below {'1e-8' if s * end >= 20 else '1e-4'}, so stopping there changes nothing visible. The formula {form} gives {exact:.5f}, and the sum agrees. A larger s makes the weight fall faster, so the beginning of the function counts more.", "", f"integral {total:.5f}\nformula  {exact:.5f}\n")
+
+
+def _sg(v, first=False):
+    """A signed coefficient for a formula: ' + 3', ' - 2'."""
+    return f"{v}" if first else f" + {v}" if v >= 0 else f" - {-v}"
+
+
+def tf_partial(R):
+    a, b = R.sample(range(1, 7), 2)
+    A, B = R.choice([-5, -4, -3, -2, 2, 3, 4, 5]), R.choice([-5, -4, -3, -2, 2, 3, 4, 5])
+    p, q = A + B, A * b + B * a
+    ts = [0, 0.5, 1, 2]
+    v = [A * math.exp(-a * t) + B * math.exp(-b * t) for t in ts]
+    if p == 0 or q == 0 or _near(v, 4):
+        return None
+    F = _one(f"({p}s{_sg(q)}) / ((s + {a})(s + {b}))")
+    code = _put(r'''int main(void) {
+    const double p = @p@, q = @q@, a = @a@, b = @b@;    /* (p s + q) / ((s + a)(s + b)) */
+    double first = (q - p * a) / (b - a);           /* put s = -a, without its own factor */
+    double second = (q - p * b) / (a - b);
+    printf("%g / (s + %g) %+g / (s + %g)\n", first, a, second, b);
+    const double times[] = {0, 0.5, 1, 2};
+    for (int i = 0; i < 4; i++) {
+        double t = times[i];
+        printf("f(%g) = %.4f\n", t, first * exp(-a * t) + second * exp(-b * t));
+    }
+    return 0;
+}
+''', p=p, q=q, a=a, b=b)
+    return ([f"Find the inverse Laplace transform of {F} with partial fractions and print it at t = 0, 0.5, 1 and 2.", f"Split {F} into partial fractions and evaluate the function of time.", "Compute an inverse Laplace transform with partial fractions in C."], "stdio.h math.h",
+            ["Write the fraction as first / (s + a) + second / (s + b).", "Find each number by inserting the zero of its factor.", "Replace 1 / (s + a) by e^(-at).", "Evaluate the sum at a few times."], code,
+            f"Each simple fraction belongs to one decaying curve, so {F} becomes {A}e^(-{a}t){_sg(B)}e^(-{b}t).".replace("e^(-1t)", "e^(-t)") + f" At t = 0 the two numbers add up to {p}, which is also the factor of s on top. Both curves fade away, because the poles -{a} and -{b} are negative. The one with the smaller number, e^(-{min(a, b)}t), lasts longest.".replace("e^(-1t)", "e^(-t)"),
+            "", f"{A} / (s + {a}) {B:+d} / (s + {b})\n" + "".join(f"f({t:g}) = {y:.4f}\n" for t, y in zip(ts, v)))
+
+
+def tf_ode(R):
+    a, b = sorted(R.sample(range(1, 6), 2))
+    y0, v0 = R.randint(-3, 6), R.randint(-4, 6)
+    n1, n2 = v0 + b * y0, v0 + a * y0
+    A, B = n1 / (b - a), -n2 / (b - a)
+    if (y0 == 0 and v0 == 0) or A == 0 or B == 0:
+        return None
+    ts = [0.5, 1, 2]
+    # the same equation with small steps
+    y, v, h, got = float(y0), float(v0), 0.0001, []
+    for i in range(20000):
+        m1y, m1v = v, -(a + b) * v - a * b * y
+        my, mv = y + h / 2 * m1y, v + h / 2 * m1v
+        y, v = y + h * mv, v + h * (-(a + b) * mv - a * b * my)
+        if i + 1 in (5000, 10000, 20000):
+            got.append(y)
+    ex = [A * math.exp(-a * t) + B * math.exp(-b * t) for t in ts]
+    if _near(ex + got, 4) or any(f"{p:.4f}" != f"{q:.4f}" for p, q in zip(ex, got)) or any(abs(x) < 1e-3 for x in ex):
+        return None
+    eq = f"y'' + {a + b}y' + {a * b}y = 0"
+    code = _put(r'''int main(void) {
+    const double a = @a@, b = @b@, y0 = @y0@, v0 = @v0@;     /* s^2 + (a + b)s + ab = (s + a)(s + b) */
+    double first = (v0 + b * y0) / (b - a), second = -(v0 + a * y0) / (b - a);
+    double y = y0, v = v0, h = 0.0001;
+    printf("y(t) = %.4f e^(-%gt) %+.4f e^(-%gt)\n", first, a, second, b);
+    for (int i = 1; i <= 20000; i++) {              /* check with small midpoint steps */
+        double my = y + h / 2 * v, mv = v + h / 2 * (-(a + b) * v - a * b * y);
+        y += h * mv;
+        v += h * (-(a + b) * mv - a * b * my);
+        if (i == 5000 || i == 10000 || i == 20000) {
+            double t = i * h;
+            printf("t = %g: formula %.4f, steps %.4f\n", t, first * exp(-a * t) + second * exp(-b * t), y);
+        }
+    }
+    return 0;
+}
+''', a=a, b=b, y0=y0, v0=v0)
+    return ([f"Solve {eq} with y(0) = {y0} and y'(0) = {v0} using the Laplace transform, and check the result with small steps.", f"Use the Laplace transform to solve the differential equation {eq}, y(0) = {y0}, y'(0) = {v0}.", "Solve a differential equation with the Laplace transform in C."], "stdio.h math.h",
+            ["Transform the equation, which turns derivatives into powers of s.", "Factor the polynomial in s and split into partial fractions.", "Go back to two decaying curves.", "Compare with a step by step solution."], code,
+            f"The transform turns the differential equation into plain algebra: (s^2 + {a + b}s + {a * b})Y = {y0}s{_sg(v0 + (a + b) * y0)}. The polynomial is (s + {a})(s + {b}), so the solution is made of e^(-{a}t) and e^(-{b}t) with the factors {A:.4f} and {B:.4f}, which add up to y(0) = {y0}. The small steps reach the same values, which confirms the algebra.".replace("+ 1s", "+ s").replace("(-1t)", "(-t)").replace("= 1s", "= s").replace("= -1s", "= -s"),
+            "", f"y(t) = {A:.4f} e^(-{a}t) {B:+.4f} e^(-{b}t)\n" + "".join(f"t = {t:g}: formula {p:.4f}, steps {q:.4f}\n" for t, p, q in zip(ts, ex, got)))
+
+
+def tf_z(R):
+    if R.random() < 0.5:
+        x, z = [R.randint(-4, 7) for _ in range(R.randint(3, 6))], R.choice([2, -2, 4, 0.5, -1, 1])
+        val = sum(v / z ** i for i, v in enumerate(x))
+        terms = "".join((_sg(v, not i) + (f"z^-{i}" if i else "")) for i, v in enumerate(x) if v or not i)
+        terms = _one(terms)
+        code = _put(r'''int main(void) {
+    const double x[] = {@x@}, z = @z@;
+    double sum = 0, power = 1;                      /* power is z to the minus n */
+    for (int n = 0; n < (int)(sizeof x / sizeof x[0]); n++) {
+        sum += x[n] * power;
+        power /= z;
+    }
+    printf("X(%g) = %.5f\n", z, sum + 0.0);
+    return 0;
+}
+''', x=_js(x), z=z)
+        return ([f"Evaluate the z-transform of the sequence {_js(x)} at z = {z:g}.", f"Compute X(z) = sum of x[n] z^-n for x = {_js(x)} and z = {z:g}.", "Compute the z-transform of a short sequence in C."], "stdio.h",
+                ["Start with the power 1.", "Add each sample times the current power.", "Divide the power by z for the next sample."], code,
+                f"The z-transform turns a sequence into the function X(z) = {terms}, where z^-1 means a delay of one sample. " + ("At z = 1 every power is 1, so the result is just the sum of the samples. " if z == 1 else "At z = -1 the samples are added with alternating signs. " if z == -1 else f"At z = {z:g} the sample number n is divided by {z:g} to the power n. ".replace("by -2 to", "by (-2) to")) + f"The result is {val + 0.0:.5f}. A finite sequence has a value for every z except 0.", "", f"X({z:g}) = {val + 0.0:.5f}\n")
+    a, z = R.choice([0.5, 0.25, 0.8, -0.5, 0.9]), R.choice([1, 2, 1.5, -2, 0.4])
+    n = R.choice([20, 40, 60, 200])
+    r = a / z
+    if abs(r) == 1 or (abs(r) > 1 and n > 40):
+        return None
+    s, p = 0.0, 1.0
+    for _ in range(n):
+        s += p
+        p *= a / z
+    ok = abs(z) > abs(a)
+    if ok and abs(s - 1 / (1 - r)) > 1e-7:
+        return None
+    code = _put(r'''int main(void) {
+    const double a = @a@, z = @z@;                    /* the sequence 1, a, a^2, a^3, ... */
+    double sum = 0, term = 1;
+    for (int n = 0; n < @n@; n++) {
+        sum += term;                                /* a^n * z^-n */
+        term *= a / z;
+    }
+    if (fabs(z) > fabs(a)) {
+        printf("sum %.5f, formula %.5f\n", sum, z / (z - a));
+    } else {
+        printf("outside the region of convergence, the sum is already %.3e\n", sum);
+    }
+    return 0;
+}
+''', a=a, z=z, n=n)
+    return ([f"Compute the z-transform of {a}^n at z = {z:g} from {n} terms and compare it with z / (z - {a}).".replace("- -", "+ ").replace(f"of {a}^n", f"of ({a})^n"), f"Check the region of convergence of the z-transform of ({a})^n at z = {z:g}.", "Sum the z-transform of a geometric sequence in C."], "stdio.h math.h",
+            ["Add up the terms (a / z)^n.", "Check whether z lies outside the circle with radius |a|.", "Compare with the formula z / (z - a)."], code,
+            f"The terms form a geometric series with the ratio a / z = {r:g}. " + (f"Its size is below 1, so the sum settles at {s:.5f}, just as the formula says." if ok else f"Its size is above 1, so the terms grow and there is no sum. The formula would still give a number, but it means nothing here.") + f" The transform of this sequence exists only for |z| > {abs(a)}, which is called the region of convergence.", "", f"sum {s:.5f}, formula {z / (z - a):.5f}\n" if ok else "outside the region of convergence, the sum is already " + f"{s:.3e}\n")
+
+
+def tf_zinv(R):
+    num, den = [R.randint(-3, 5) for _ in range(R.choice([1, 2, 2]))], [1] + [R.choice([-2, -1, 1, 2, 3, 0]) for _ in range(R.choice([1, 2]))]
+    if not num[0] or not den[-1]:
+        return None
+    n, x = R.randint(6, 9), []
+    for i in range(n):
+        x.append((num[i] if i < len(num) else 0) - sum(den[k] * x[i - k] for k in range(1, len(den)) if i >= k))
+    if max(map(abs, x)) > 99999:
+        return None
+    poly = lambda c: "".join(((_sg(v, not i) if i == 0 else (" + " if v > 0 else " - ") + ("" if abs(v) == 1 else str(abs(v)))) + (f"z^-{i}" if i else "")) for i, v in enumerate(c) if v)
+    H = (f"({poly(num)})" if len([v for v in num if v]) > 1 else poly(num)) + f" / ({poly(den)})"
+    code = _put(r'''#define SHOW @n@
+
+int main(void) {
+    const int top[] = {@num@}, bottom[] = {@den@};       /* factors of 1, z^-1, z^-2, ... */
+    const int tops = sizeof top / sizeof top[0], bottoms = sizeof bottom / sizeof bottom[0];
+    int x[SHOW];
+    for (int n = 0; n < SHOW; n++) {
+        x[n] = n < tops ? top[n] : 0;
+        for (int k = 1; k < bottoms && k <= n; k++) {
+            x[n] -= bottom[k] * x[n - k];           /* what earlier samples already explain */
+        }
+        printf("%d%s", x[n], n < SHOW - 1 ? " " : "\n");
+    }
+    return 0;
+}
+''', n=n, num=_js(num), den=_js(den))
+    return ([f"Find the first {n} samples of the inverse z-transform of {H} by long division.", f"Expand {H} into powers of z^-1 and print {n} coefficients.", "Compute an inverse z-transform by long division in C."], "stdio.h",
+            ["Store the factors of the top and the bottom.", "Take the next factor of the top.", "Subtract what the earlier samples contribute through the bottom.", f"Repeat for {n} samples."], code,
+            f"Dividing the polynomials gives a series in z^-1, and the factor of z^-n is the sample x[n]. It starts with {x[0]}, and every later sample follows from the ones before it, so {H} is also the recipe of a digital filter: these samples are its answer to a single 1. " + ("They grow without end, so the filter is unstable." if abs(x[-1]) > 4 * max(1, abs(x[0])) else "The program computes exactly as many as needed."), "", _js(x, " ") + "\n")
+
+
+def tf_poles(R):
+    if R.random() < 0.5:
+        p, q = R.choice([0.5, 0.8, -0.5, 0.9, 0.2, -0.8, 1.2, -1.5, 1.0]), R.choice([0.4, 0.1, -0.2, 0.6, -0.6, 0.3])
+        a1, a2 = round(p + q, 4), round(-p * q, 4)
+    else:
+        a1, a2 = R.choice([0.5, 1, 1.2, -1, 1.6, 0.4]), R.choice([-0.5, -0.8, -0.9, -1, -1.25, -0.64])
+    d = a1 * a1 + 4 * a2
+    if abs(d) < 1e-3 or a1 == 0:
+        return None
+    if d > 0:
+        r = [(a1 + math.sqrt(d)) / 2, (a1 - math.sqrt(d)) / 2]
+        big = max(abs(r[0]), abs(r[1]))
+        out = f"real poles {_t0(r[0]):.4f} and {_t0(r[1]):.4f}\n"
+    else:
+        big = math.sqrt(-a2)
+        out = f"complex poles {a1 / 2:.4f} +/- {math.sqrt(-d) / 2:.4f}i, distance {big:.4f}\n"
+    word = "stable" if big < 1 - 1e-9 else "unstable" if big > 1 + 1e-9 else "on the border"
+    x, sg = [], lambda v: f" + {v:g}" if v >= 0 else f" - {-v:g}"
+    code = _put(r'''int main(void) {
+    const double a = @a@, b = @b@;                    /* y[n] = x[n] + a y[n-1] + b y[n-2] */
+    double d = a * a + 4 * b, size;                 /* poles: z^2 - a z - b = 0 */
+    if (d >= 0) {
+        double p = (a + sqrt(d)) / 2, q = (a - sqrt(d)) / 2;
+        size = fabs(p) > fabs(q) ? fabs(p) : fabs(q);
+        printf("real poles %.4f and %.4f\n", p, q);
+    } else {
+        size = sqrt(-b);
+        printf("complex poles %.4f +/- %.4fi, distance %.4f\n", a / 2, sqrt(-d) / 2, size);
+    }
+    puts(size < 1 - 1e-9 ? "stable" : size > 1 + 1e-9 ? "unstable" : "on the border");
+    return 0;
+}
+''', a=f"{a1:g}", b=f"{a2:g}")
+    f = _one(f"y[n] = x[n]{sg(a1)} y[n-1]{sg(a2)} y[n-2]")
+    return ([f"Find the poles of the filter {f} and say whether it is stable.", f"Is the digital filter {f} stable? Compute its poles.", "Check the stability of a digital filter in C."], "stdio.h math.h",
+            ["Write the filter as a polynomial in z.", "Solve the quadratic equation for its two poles.", "Compare their distance from 0 with 1."], code,
+            "The z-transform turns the filter into 1 / " + _one(f"(1{sg(-a1)}z^-1{sg(-a2)}z^-2)") + f", and the poles are the zeros of the bottom. Each pole p adds a part that behaves like p^n. The largest distance from 0 is {big:.4f}, " + {"stable": "which is below 1, so every echo fades and the filter is stable.", "unstable": "which is above 1, so an echo grows with every step and the filter is unstable.", "on the border": "exactly on the unit circle, so an echo neither fades nor grows. Such a filter is not usable as a stable one."}[word] + (" Complex poles make the output swing while it changes." if d < 0 else ""), "", out + word + "\n")
+
+
+def tf_freq(R):
+    kind = R.randrange(3)
+    if kind == 0:
+        m = R.randint(2, 5)
+        b, a, name = [1 / m] * m, [1.0], f"moving average of {m} samples"
+        bs, note = ", ".join([f"1.0 / {m}"] * m), "An average passes slow changes and weakens fast ones"
+    elif kind == 1:
+        g = R.choice([0.1, 0.2, 0.25, 0.3, 0.5])
+        b, a, name = [g], [1.0, round(g - 1, 4)], f"smoothing filter y[n] = {g} x[n] + {round(1 - g, 4)} y[n-1]"
+        bs, note = f"{g}", "A smoothing filter passes slow changes and weakens fast ones"
+    else:
+        b, a, name = [1.0, -1.0], [1.0], "difference filter y[n] = x[n] - x[n-1]"
+        bs, note = "1, -1", "A difference removes the constant part and strengthens fast changes"
+    parts = R.choice([4, 6, 8]) if kind < 2 else R.choice([3, 4, 5, 6, 8, 9, 10, 12])
+    H = []
+    for k in range(parts + 1):
+        z = cmath.exp(-1j * math.pi * k / parts)
+        H.append(abs(sum(v * z ** i for i, v in enumerate(b)) / sum(v * z ** i for i, v in enumerate(a))))
+    if _near(H):
+        return None
+    code = _put(r'''int main(void) {
+    const double b[] = {@b@}, a[] = {@a@};    /* top and bottom of H(z) */
+    const int nb = sizeof b / sizeof b[0], na = sizeof a / sizeof a[0];
+    for (int k = 0; k <= @p@; k++) {
+        double angle = acos(-1) * k / @p@;            /* from 0 to half the sample rate */
+        double complex step = cexp(-I * angle), power = 1, top = 0, bottom = 0;
+        for (int i = 0; i < nb || i < na; i++) {
+            top += i < nb ? b[i] * power : 0;
+            bottom += i < na ? a[i] * power : 0;
+            power *= step;
+        }
+        double gain = cabs(top / bottom);
+        printf("%5.1f degrees: gain %.3f\n", angle * 180 / acos(-1), gain < 5e-4 ? 0 : gain);
+    }
+    return 0;
+}
+''', b=bs, a=", ".join(f"{v:g}" for v in a), p=parts)
+    return ([f"Print the frequency response of the {name} at {parts + 1} points between 0 and half the sample rate.", f"How strongly does the {name} pass each frequency? Print the gain at {parts + 1} points.", "Compute the frequency response of a digital filter in C."], "stdio.h math.h complex.h",
+            ["Write the filter as H(z), a top divided by a bottom.", "Insert points on the unit circle for z.", "Print the size of the result as the gain."], code,
+            f"On the unit circle the z-transform becomes the Fourier transform, so inserting z = e^(iw) shows what happens to a wave of that frequency. {note}: the gain starts at {_t0(H[0]):.3f} for a constant signal and is {_t0(H[-1]):.3f} at half the sample rate, where the signal flips its sign with every sample.", "", "".join(f"{180 * k / parts:5.1f} degrees: gain {_t0(h):.3f}\n" for k, h in enumerate(H)))
+
+
+def tf_bilinear(R):
+    tau, T, n = R.choice([1, 2, 5, 0.5]), R.choice([0.1, 0.2, 0.5, 0.25]), R.randint(5, 8)
+    if T >= tau:
+        return None
+    k = 2 * tau / T
+    b, a = 1 / (1 + k), (k - 1) / (1 + k)
+    y, last, ys = 0.0, 0.0, []
+    for i in range(n):
+        y = b * (1.0 + last) + a * y
+        last = 1.0
+        ys.append(y)
+    ex = [1 - math.exp(-(i + 0.5) * T / tau) for i in range(n)]
+    if _near(ys + ex + [a, b], 4):
+        return None
+    code = _put(r'''int main(void) {
+    const double tau = @tau@, T = @T@;                  /* time constant and sample time in seconds */
+    double k = 2 * tau / T;                         /* s becomes 2 / T * (z - 1) / (z + 1) */
+    double b = 1 / (1 + k), a = (k - 1) / (1 + k);
+    double y = 0, last = 0;
+    printf("y[n] = %.4f (x[n] + x[n-1]) + %.4f y[n-1]\n", b, a);
+    for (int n = 0; n < @n@; n++) {
+        double x = 1;                               /* the input jumps from 0 to 1 */
+        y = b * (x + last) + a * y;
+        last = x;
+        printf("%d: %.4f\n", n, y);
+    }
+    return 0;
+}
+''', tau=tau, T=T, n=n)
+    return ([f"Turn the analog low-pass 1 / ({tau}s + 1) into a digital filter with the bilinear transform (sample time {T} s) and print {n} steps of its step response.".replace("(1s", "(s"), f"Discretize a first order low-pass with time constant {tau} s and sample time {T} s using the bilinear transform.", "Use the bilinear transform to design a digital filter in C."], "stdio.h",
+            ["Replace s by 2 / T * (z - 1) / (z + 1).", "Sort the result into a difference equation.", "Feed it a jump from 0 to 1 and print the output."], code,
+            f"The Laplace transform describes the analog filter and the z-transform the digital one. The bilinear transform connects them, and it always turns a stable analog filter into a stable digital one. Here the pole ends up at {a:.4f}, inside the unit circle. The output climbs toward 1, and it reaches about 63% after one time constant of {tau} s, which is {tau / T:g} samples.", "", f"y[n] = {b:.4f} (x[n] + x[n-1]) + {a:.4f} y[n-1]\n" + "".join(f"{i}: {v:.4f}\n" for i, v in enumerate(ys)))
+
+
+TRANSFORMS_KINDS = [(tf_dft, 6), (tf_fft, 9), (tf_filter, 5), (tf_dct, 6), (tf_stft, 5), (tf_dft2, 4), (tf_conv, 5), (tf_goertzel, 4), (tf_haar, 4), (tf_walsh, 3), (tf_ntt, 3), (tf_laplace, 4), (tf_partial, 6), (tf_ode, 5), (tf_z, 6), (tf_zinv, 6), (tf_poles, 5), (tf_freq, 3), (tf_bilinear, 2)]
+
+TRANSFORMS_QA = [   # (wordings, the last one kept for the test; answer; entries for ask_wordings())
+    (["What does a Fourier transform do?", "Why would I use a Fourier transform?", "How can a program find the frequencies in a signal?"],
+     "A Fourier transform describes a signal by the waves it is made of. Each output tells how strong one frequency is and how it is shifted. It is used to find tones, remove noise, compress data and speed up convolution. Nothing is lost: the inverse transform gives the signal back.",
+     "@N a Fourier transform // the Fourier transform // the frequency domain @D the time domain ~ the frequency domain @V find frequencies in a signal in C"),
+    (["What is the difference between the DFT and the FFT?", "Why is the FFT fast?", "Do the DFT and the FFT give the same result?"],
+     "Both give the same numbers. The DFT is the definition, and computing it directly takes n * n steps. The FFT is a fast way to compute it: it splits the samples into even and odd ones again and again, which needs only about n * log2(n) steps. For 1024 samples that is about 10,000 steps instead of a million.",
+     "@N the FFT // the fast Fourier transform // a DFT @D the DFT ~ the FFT // DFT ~ FFT @V write an FFT in C // compute a DFT in C"),
+    (["Which kinds of Fourier transform are there?", "What are the variants of the Fourier transform?", "Which Fourier transform fits sampled data?"],
+     "The Fourier series describes repeating signals, and the continuous Fourier transform describes signals of any length as formulas. For samples there is the discrete Fourier transform, usually computed as an FFT. The short-time version works on small frames and shows how frequencies change, and the 2D version handles images. The cosine transform is a close relative with real numbers only.",
+     "@N the variants of the Fourier transform // the Fourier series @D a Fourier series ~ a Fourier transform"),
+    (["What is a discrete cosine transform?", "Why is the DCT used for compression?", "Which transform uses only cosines?"],
+     "A discrete cosine transform writes samples as a sum of cosines, with real numbers only. For smooth data most of the energy ends up in the first few coefficients, so the others can be stored roughly or dropped. That makes it useful for compressing pictures and sound.",
+     "@N a discrete cosine transform // the DCT @D the DCT ~ the DFT @V write a DCT in C"),
+    (["What is a short-time Fourier transform?", "What is a window function for?", "How do I see how a sound changes over time?"],
+     "A short-time Fourier transform cuts a signal into short frames and transforms each one, which shows how the frequencies change. A window function fades the edges of a frame, because a hard cut would spread energy into wrong bins. Long frames separate frequencies better, short frames separate moments better.",
+     "@N a short-time Fourier transform // a spectrogram // a window function @V write a short-time Fourier transform in C"),
+    (["What is a Laplace transform?", "What is the Laplace transform used for?", "How does e to the minus st help to solve equations?"],
+     "The Laplace transform multiplies a function of time by e^(-st) and integrates from 0 to infinity. A derivative becomes a multiplication by s, so differential equations turn into algebra. It is used for circuits, control systems and vibrations. For example, the constant 1 becomes 1 / s and e^(-at) becomes 1 / (s + a).",
+     "@N the Laplace transform // a Laplace transform @D the Laplace transform ~ the Fourier transform @V compute a Laplace transform in C // solve a differential equation with Laplace"),
+    (["How do I compute an inverse Laplace transform?", "What are partial fractions for?", "How do I get back from s to t?"],
+     "Split the fraction into simple parts first. The number over (s + a) is found by leaving that factor out and inserting s = -a. Each part A / (s + a) then turns into A * e^(-at), and the sum of these curves is the function of time. Pairs of complex poles give sine and cosine curves that fade or grow.",
+     "@N the inverse Laplace transform // a partial fraction @V compute an inverse Laplace transform in C"),
+    (["What is a z-transform?", "What does z to the minus 1 mean?", "What is the Laplace transform of sampled signals called?"],
+     "The z-transform turns a sequence into the sum of x[n] * z^-n. The factor z^-1 stands for a delay of one sample, so a difference equation becomes a simple fraction. It does for digital filters what the Laplace transform does for analog ones. On the unit circle it equals the Fourier transform of the sequence.",
+     "@N the z-transform // a z-transform @D the z-transform ~ the Laplace transform @V compute a z-transform in C"),
+    (["What is the region of convergence?", "For which z does a z-transform exist?", "Why does a transform need a region?"],
+     "A transform with infinitely many terms only makes sense where the sum settles. For the sequence a^n this is the case when |z| is larger than |a|, and that outside of a circle is the region of convergence. Two different sequences can share the same formula, so the region is needed to tell them apart.",
+     "@N the region of convergence"),
+    (["When is a digital filter stable?", "What do the poles of a filter tell me?", "Why must poles be inside the unit circle?"],
+     "A digital filter is stable when all its poles lie inside the unit circle. Each pole p adds a part to the output that behaves like p^n: it fades if |p| is below 1 and grows if it is above. For an analog filter the rule is that the real part of every pole must be negative.",
+     "@N a pole of a filter // the unit circle in the z-plane @V check whether a digital filter is stable"),
+    (["How do I compute an inverse z-transform?", "How does long division give the samples?", "How do I turn X(z) back into a sequence?"],
+     "Write the function as a fraction in z^-1 and divide the polynomials. The factor of z^-n in the result is the sample x[n]. A program computes each sample from the top of the fraction minus the earlier samples times the factors of the bottom. For a formula instead of numbers, use partial fractions and a table.",
+     "@N the inverse z-transform @V compute an inverse z-transform in C"),
+    (["What is the bilinear transform?", "How do I turn an analog filter into a digital one?", "How are s and z related?"],
+     "The bilinear transform replaces s by 2 / T * (z - 1) / (z + 1), where T is the sample time. This turns the formula of an analog filter into a digital one that a program can run as a difference equation. Stable filters stay stable. High frequencies are squeezed a little, so the cutoff is often corrected beforehand.",
+     "@N the bilinear transform @V design a digital filter from an analog one"),
+    (["What is a wavelet transform?", "How do wavelets differ from Fourier waves?", "Which transform shows where a change happens?"],
+     "A wavelet transform describes a signal with short waves of different lengths instead of endless ones, so it shows both the scale and the place of a change. The Haar wavelet is the simplest: it replaces pairs of samples by their average and difference, then repeats this with the averages. Small differences can be dropped for compression.",
+     "@N a wavelet transform // the Haar wavelet @D a wavelet transform ~ a Fourier transform @V write a Haar transform in C"),
+    (["What does the convolution theorem say?", "How does an FFT speed up convolution?", "Why multiply two spectra?"],
+     "The convolution theorem says that convolving two signals gives the same result as multiplying their transforms bin by bin and transforming back. With an FFT this is much faster for long signals. Fill both with zeros up to the length of the result first, otherwise the end wraps around to the start.",
+     "@N the convolution theorem @D linear convolution ~ circular convolution @V convolve two signals with an FFT"),
+]
+
+
+def make_transforms(seed, tests, taken):
+    """Fourier, Laplace and z transforms: (documents, test items, checks to run)."""
+    return make_area(seed, 431, "transforms", TRANSFORMS_KINDS, TRANSFORMS_QA, 3000, 110, 16, tests, taken)
+
+
+# ----------------------------------------------------------------------------- image processing, with simulated image hardware
+# Written for this dataset with tiny made-up images. Registers, sensors and displays are invented and simulated.
+def _pic(R, h, w, top=9):
+    """A small made-up gray image: noise, a bright box, or a slope."""
+    kind = R.randrange(3)
+    if kind == 0:
+        return [[R.randint(0, top) for _ in range(w)] for _ in range(h)]
+    if kind == 1:
+        r0, c0, r1, c1 = R.randint(0, h // 2), R.randint(0, w // 2), R.randint(h // 2, h - 1), R.randint(w // 2, w - 1)
+        a, b = R.sample(range(top + 1), 2)
+        return [[a if r0 <= r <= r1 and c0 <= c <= c1 else b for c in range(w)] for r in range(h)]
+    k, m = R.randint(0, 2), R.randint(1, 2)
+    return [[min(top, k * r + m * c + R.randint(0, 1)) for c in range(w)] for r in range(h)]
+
+
+def _blob(R, h, w, p=0.5):
+    return ["".join("#" if R.random() < p else "." for _ in range(w)) for _ in range(h)]
+
+
+def _strs(rows, pad=8):
+    return ",\n".join(" " * pad + f'"{r}"' for r in rows)
+
+
+def _irows(m):
+    return "; ".join(_js(r, " ") for r in m)
+
+
+def _show(m, f="{:3d}"):
+    return "".join("".join(f.format(v) for v in r) + "\n" for r in m)
+
+
+_PRINT = '''    for (int r = 0; r < H; r++) {
+        for (int c = 0; c < W; c++) {
+            printf("%3d", out[r][c]);
+        }
+        printf("\\n");
+    }
+    return 0;
+}
+'''
+
+
+def _clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def im_filter(R):
+    h, w = R.randint(3, 5), R.randint(4, 6)
+    m = _pic(R, h, w)
+    kind = R.choice(["mean", "gauss", "sharpen"])
+    k = {"mean": [[1] * 3] * 3, "gauss": [[1, 2, 1], [2, 4, 2], [1, 2, 1]], "sharpen": [[0, -1, 0], [-1, 5, -1], [0, -1, 0]]}[kind]
+    div = {"mean": 9, "gauss": 16, "sharpen": 1}[kind]
+    out = [[_clamp(int(sum(k[i + 1][j + 1] * m[_clamp(r + i, 0, h - 1)][_clamp(c + j, 0, w - 1)] for i in (-1, 0, 1) for j in (-1, 0, 1)) / div), 0, 255) for c in range(w)] for r in range(h)]
+    code = _put(r'''#define H @h@
+#define W @w@
+
+int clamp(int v, int low, int high) {
+    return v < low ? low : v > high ? high : v;
+}
+
+int main(void) {
+    const int in[H][W] = {
+@rows@
+    };
+    const int kernel[3][3] = {{@a@}, {@b@}, {@c@}};
+    int out[H][W];
+    for (int r = 0; r < H; r++) {
+        for (int c = 0; c < W; c++) {
+            int sum = 0;
+            for (int i = -1; i <= 1; i++) {
+                for (int j = -1; j <= 1; j++) {     /* outside the image, use the nearest edge pixel */
+                    sum += kernel[i + 1][j + 1] * in[clamp(r + i, 0, H - 1)][clamp(c + j, 0, W - 1)];
+                }
+            }
+            out[r][c] = clamp(sum / @div@, 0, 255);
+        }
+    }
+@print@''', h=h, w=w, rows=_grid(m), a=_js(k[0]), b=_js(k[1]), c=_js(k[2]), div=div, print=_PRINT)
+    name = {"mean": "3 x 3 box blur", "gauss": "3 x 3 Gaussian blur", "sharpen": "3 x 3 sharpening filter"}[kind]
+    r, c = h // 2, w // 2
+    why = {"mean": "All nine weights are equal, so each new pixel is the plain average of its neighborhood. Noise shrinks, but edges get soft.",
+           "gauss": "The weights add up to 16 and are largest in the middle, so near pixels count more than corners. This looks softer than a plain average with the same size.",
+           "sharpen": "The weights add up to 1, so flat areas stay as they are. Where a pixel differs from its four neighbors, the difference is added once more, which makes edges stronger and noise too."}[kind]
+    return ([f"Apply a {name} to the {h} x {w} image {_irows(m)}.", f"Filter the image {_irows(m)} with a {name} and repeat the edge pixels at the border.", f"Write a {name} in C."], "stdio.h",
+            ["Visit every pixel.", "Multiply the 3 x 3 neighborhood by the weights and add up.", "Repeat edge pixels outside the image.", f"Divide by {div} and keep the result between 0 and 255." if div > 1 else "Keep the result between 0 and 255."], code,
+            f"{why} Pixel ({r}, {c}) " + (f"changes from {m[r][c]} to {out[r][c]}" if m[r][c] != out[r][c] else f"keeps its value {m[r][c]}") + ". The result goes into a second array, because later pixels still need the old values.", "", _show(out))
+
+
+def im_sobel(R):
+    h, w = R.randint(4, 5), R.randint(5, 6)
+    m = _pic(R, h, w)
+    out = [[0] * w for _ in range(h)]
+    for r in range(1, h - 1):
+        for c in range(1, w - 1):
+            gx = m[r - 1][c + 1] + 2 * m[r][c + 1] + m[r + 1][c + 1] - m[r - 1][c - 1] - 2 * m[r][c - 1] - m[r + 1][c - 1]
+            gy = m[r + 1][c - 1] + 2 * m[r + 1][c] + m[r + 1][c + 1] - m[r - 1][c - 1] - 2 * m[r - 1][c] - m[r - 1][c + 1]
+            out[r][c] = abs(gx) + abs(gy)
+    top = max(map(max, out))
+    if top == 0:
+        return None
+    r, c = next((r, c) for r in range(h) for c in range(w) if out[r][c] == top)
+    code = _put(r'''#define H @h@
+#define W @w@
+
+int main(void) {
+    const int in[H][W] = {
+@rows@
+    };
+    int out[H][W] = {{0}};
+    for (int r = 1; r < H - 1; r++) {
+        for (int c = 1; c < W - 1; c++) {
+            int right = in[r - 1][c + 1] + 2 * in[r][c + 1] + in[r + 1][c + 1];
+            int left = in[r - 1][c - 1] + 2 * in[r][c - 1] + in[r + 1][c - 1];
+            int below = in[r + 1][c - 1] + 2 * in[r + 1][c] + in[r + 1][c + 1];
+            int above = in[r - 1][c - 1] + 2 * in[r - 1][c] + in[r - 1][c + 1];
+            out[r][c] = abs(right - left) + abs(below - above);
+        }
+    }
+@print@''', h=h, w=w, rows=_grid(m), print=_PRINT)
+    return ([f"Detect edges in the {h} x {w} image {_irows(m)} with the Sobel operator.", f"Print the Sobel edge strength of every pixel of {_irows(m)}.", "Write a Sobel edge detector in C."], "stdio.h stdlib.h",
+            ["Skip the border, where neighbors are missing.", "Subtract the left side from the right side, with double weight in the middle.", "Do the same from top to bottom.", "Add both sizes as the edge strength."], code,
+            f"An edge is a place where the brightness changes quickly, so the program compares opposite sides of each pixel. Flat areas give 0. The strongest value here is {top} at row {r}, column {c}. Adding the two sizes avoids a square root and is close enough for finding edges. A threshold on the result would give a plain edge map.", "", _show(out))
+
+
+def im_median(R):
+    h, w = R.randint(3, 4), R.randint(4, 6)
+    m = [[R.randint(4, 6) for _ in range(w)] for _ in range(h)]
+    spots = R.sample([(r, c) for r in range(1, h - 1) for c in range(1, w - 1)], R.randint(1, min(2, (h - 2) * (w - 2))))
+    for r, c in spots:
+        m[r][c] = R.choice([0, 99])
+    out = [list(r) for r in m]
+    for r in range(1, h - 1):
+        for c in range(1, w - 1):
+            out[r][c] = sorted(m[r + i][c + j] for i in (-1, 0, 1) for j in (-1, 0, 1))[4]
+    r, c = spots[0]
+    code = _put(r'''#define H @h@
+#define W @w@
+
+int main(void) {
+    const int in[H][W] = {
+@rows@
+    };
+    int out[H][W];
+    memcpy(out, in, sizeof out);                    /* the border stays as it is */
+    for (int r = 1; r < H - 1; r++) {
+        for (int c = 1; c < W - 1; c++) {
+            int v[9], n = 0;
+            for (int i = r - 1; i <= r + 1; i++) {
+                for (int j = c - 1; j <= c + 1; j++) {
+                    int k = n++;
+                    for (; k > 0 && v[k - 1] > in[i][j]; k--) {     /* insert in sorted order */
+                        v[k] = v[k - 1];
+                    }
+                    v[k] = in[i][j];
+                }
+            }
+            out[r][c] = v[4];                       /* the middle of nine */
+        }
+    }
+@print@''', h=h, w=w, rows=_grid(m), print=_PRINT)
+    return ([f"Remove salt-and-pepper noise from {_irows(m)} with a 3 x 3 median filter.", f"Clean the image {_irows(m)} with a median filter.", "Write a median filter for images in C."], "stdio.h string.h",
+            ["Copy the image, so the border stays the same.", "Collect the nine pixels around each inner pixel in sorted order.", "Take the middle value."], code,
+            f"The pixel at row {r}, column {c} has the value {m[r][c]}, far from its neighbors. In the sorted list it stands at one end, so the middle value {out[r][c]} replaces it. An average would have smeared the wrong value over the whole neighborhood instead. A median also keeps edges sharper than a blur does.", "", _show(out))
+
+
+def im_equalize(R):
+    h, w, L = R.randint(3, 4), R.randint(4, 6), 8
+    lo = R.randint(0, 4)
+    m = [[R.randint(lo, lo + 3) for _ in range(w)] for _ in range(h)]
+    hist = [sum(r.count(v) for r in m) for v in range(L)]
+    cdf, run = [], 0
+    for v in hist:
+        run += v
+        cdf.append(run)
+    first = next(v for v in cdf if v)
+    if h * w == first:
+        return None
+    look = [((cdf[v] - first) * (L - 1) + (h * w - first) // 2) // (h * w - first) if hist[v] else 0 for v in range(L)]
+    out = [[look[v] for v in r] for r in m]
+    used = [v for v in range(L) if hist[v]]
+    code = _put(r'''#define H @h@
+#define W @w@
+#define LEVELS 8
+
+int main(void) {
+    const int in[H][W] = {
+@rows@
+    };
+    int count[LEVELS] = {0}, map[LEVELS] = {0}, first = 0, total = 0;
+    for (int r = 0; r < H; r++) {
+        for (int c = 0; c < W; c++) {
+            count[in[r][c]]++;
+        }
+    }
+    for (int v = 0; v < LEVELS; v++) {
+        if (count[v] == 0) {
+            continue;
+        }
+        total += count[v];                          /* pixels up to this level */
+        if (first == 0) {
+            first = total;
+        }
+        map[v] = ((total - first) * (LEVELS - 1) + (H * W - first) / 2) / (H * W - first);
+        printf("level %d: %d pixels -> %d\n", v, count[v], map[v]);
+    }
+    for (int r = 0; r < H; r++) {
+        for (int c = 0; c < W; c++) {
+            printf("%3d", map[in[r][c]]);
+        }
+        printf("\n");
+    }
+    return 0;
+}
+''', h=h, w=w, rows=_grid(m))
+    return ([f"Equalize the histogram of the image {_irows(m)}, which has 8 gray levels.", f"Improve the contrast of {_irows(m)} (levels 0 to 7) with histogram equalization.", "Write histogram equalization in C."], "stdio.h",
+            ["Count how often each level occurs.", "Add the counts up from dark to bright.", "Spread these sums over all levels.", "Replace every pixel through the new table."], code,
+            f"The image only uses the levels {used[0]} to {used[-1]}, so it looks flat. The running sum rises quickly where many pixels share a level, and using it as the new brightness gives these levels more room. Afterwards the darkest pixels are 0 and the brightest are 7. The order of the levels never changes, so nothing dark becomes brighter than something light.", "",
+            "".join(f"level {v}: {hist[v]} pixels -> {look[v]}\n" for v in used) + _show(out))
+
+
+def im_morph(R):
+    h, w = R.randint(5, 6), R.randint(7, 9)
+    grow = R.random() < 0.5
+    m = _blob(R, h, w, 0.2 if grow else 0.85)
+    near = ((0, 0), (0, 1), (0, -1), (1, 0), (-1, 0))
+    at = lambda r, c: 0 <= r < h and 0 <= c < w and m[r][c] == "#"
+    out = ["".join("#" if (any if grow else all)(at(r + a, c + b) for a, b in near) else "." for c in range(w)) for r in range(h)]
+    n0, n1 = sum(r.count("#") for r in m), sum(r.count("#") for r in out)
+    if n0 == n1 or n0 == 0:
+        return None
+    code = _put(r'''#define H @h@
+#define W @w@
+
+static const char *in[H] = {
+@rows@
+};
+
+int set(int r, int c) {                             /* outside the image counts as empty */
+    return r >= 0 && r < H && c >= 0 && c < W && in[r][c] == '#';
+}
+
+int main(void) {
+    for (int r = 0; r < H; r++) {
+        for (int c = 0; c < W; c++) {
+            int n = set(r, c) + set(r - 1, c) + set(r + 1, c) + set(r, c - 1) + set(r, c + 1);
+            putchar(n @test@ ? '#' : '.');
+        }
+        putchar('\n');
+    }
+    return 0;
+}
+''', h=h, w=w, rows=_strs(m, 4), test="> 0" if grow else "== 5")
+    word = "dilate" if grow else "erode"
+    return ([f"{word.capitalize()} the binary image {' '.join(m)} with a plus-shaped neighborhood.", f"{'Grow' if grow else 'Shrink'} the shapes in {' '.join(m)} by one pixel ({'dilation' if grow else 'erosion'}).", f"Write {'dilation' if grow else 'erosion'} for a binary image in C."], "stdio.h",
+            ["Look at each pixel and its four direct neighbors.", "Set the pixel if at least one of the five is set." if grow else "Keep the pixel only if all five are set.", "Treat everything outside as empty."], code,
+            (f"Dilation lets shapes grow, so small holes and gaps close. The number of set pixels rises from {n0} to {n1}." if grow else f"Erosion lets shapes shrink, so thin lines and single pixels vanish. The number of set pixels falls from {n0} to {n1}.") + (" Following it with an erosion brings the shapes back to about their old size but keeps the gaps closed." if grow else " Following it with a dilation brings the large shapes back to about their old size, while the specks stay gone."), "", "\n".join(out) + "\n")
+
+
+def im_label(R):
+    h, w = R.randint(5, 7), R.randint(7, 10)
+    m = _blob(R, h, w, R.choice([0.3, 0.4, 0.5]))
+    seen, sizes = set(), []
+    for r in range(h):
+        for c in range(w):
+            if m[r][c] == "#" and (r, c) not in seen:
+                st, n = [(r, c)], 0
+                seen.add((r, c))
+                while st:
+                    a, b = st.pop()
+                    n += 1
+                    for p in ((a + 1, b), (a - 1, b), (a, b + 1), (a, b - 1)):
+                        if 0 <= p[0] < h and 0 <= p[1] < w and m[p[0]][p[1]] == "#" and p not in seen:
+                            seen.add(p)
+                            st.append(p)
+                sizes.append((n, r, c))
+    if not 2 <= len(sizes) <= 8:
+        return None
+    code = _put(r'''#define H @h@
+#define W @w@
+
+static char image[H][W + 1] = {
+@rows@
+};
+
+int fill(int r, int c) {                            /* clears one region and returns its size */
+    if (r < 0 || r >= H || c < 0 || c >= W || image[r][c] != '#') {
+        return 0;
+    }
+    image[r][c] = '.';
+    return 1 + fill(r + 1, c) + fill(r - 1, c) + fill(r, c + 1) + fill(r, c - 1);
+}
+
+int main(void) {
+    int regions = 0;
+    for (int r = 0; r < H; r++) {
+        for (int c = 0; c < W; c++) {
+            int size = fill(r, c);
+            if (size > 0) {
+                printf("region %d at (%d, %d): %d pixels\n", ++regions, r, c, size);
+            }
+        }
+    }
+    printf("%d regions\n", regions);
+    return 0;
+}
+''', h=h, w=w, rows=_strs(m, 4))
+    big = max(sizes)
+    return ([f"Find the connected regions of # in {' '.join(m)} and print the size of each.", f"Count the separate shapes in the binary image {' '.join(m)}.", "Label connected components of a binary image in C."], "stdio.h",
+            ["Scan the image row by row.", "At a set pixel, clear the whole region with a flood fill.", "Count the pixels and print the region."], code,
+            f"Pixels belong together if they touch at a side, so shapes that meet only at a corner count as separate. The scan finds {len(sizes)} regions, and the largest has {big[0]} pixels. Clearing the pixels marks them as visited without a second array. For large images, a stack or queue is safer than recursion, because one big region could use up the call stack.", "",
+            "".join(f"region {i + 1} at ({r}, {c}): {n} pixels\n" for i, (n, r, c) in enumerate(sizes)) + f"{len(sizes)} regions\n")
+
+
+def im_otsu(R):
+    h, w = R.randint(3, 4), R.randint(5, 6)
+    a, b = R.randint(0, 3), R.randint(7, 12)
+    m = [[min(15, (a if R.random() < 0.5 else b) + R.randint(0, 3)) for _ in range(w)] for _ in range(h)]
+    flat = sum(m, [])
+    best, cut, n = -1.0, 0, len(flat)
+    vals = []
+    for t in range(15):
+        lo, hi = [v for v in flat if v <= t], [v for v in flat if v > t]
+        if not lo or not hi:
+            continue
+        d = sum(lo) / len(lo) - sum(hi) / len(hi)
+        s = len(lo) * len(hi) * d * d
+        vals.append(s)
+        if s > best + 1e-9:
+            best, cut = s, t
+    if len(vals) < 3 or sorted(vals)[-1] - 1e-6 < sorted(vals)[-2] and False:
+        return None
+    lo, hi = [v for v in flat if v <= cut], [v for v in flat if v > cut]
+    out = f"threshold {cut}\n" + "".join("".join("#" if v > cut else "." for v in r) + "\n" for r in m)
+    code = _put(r'''#define H @h@
+#define W @w@
+#define LEVELS 16
+
+int main(void) {
+    const int in[H][W] = {
+@rows@
+    };
+    int count[LEVELS] = {0}, all = 0, cut = 0;
+    for (int i = 0; i < H * W; i++) {
+        count[in[i / W][i % W]]++;
+        all += in[i / W][i % W];
+    }
+    double best = -1;
+    for (int t = 0, n = 0, sum = 0; t < LEVELS - 1; t++) {
+        n += count[t];                              /* dark pixels up to t, and their sum */
+        sum += t * count[t];
+        if (n == 0 || n == H * W) {
+            continue;
+        }
+        double gap = (double)sum / n - (double)(all - sum) / (H * W - n);
+        double score = (double)n * (H * W - n) * gap * gap;
+        if (score > best + 1e-9) {
+            best = score;
+            cut = t;
+        }
+    }
+    printf("threshold %d\n", cut);
+    for (int r = 0; r < H; r++) {
+        for (int c = 0; c < W; c++) {
+            putchar(in[r][c] > cut ? '#' : '.');
+        }
+        putchar('\n');
+    }
+    return 0;
+}
+''', h=h, w=w, rows=_grid(m))
+    return ([f"Choose a threshold for the image {_irows(m)} (levels 0 to 15) automatically with Otsu's method and print the binary image.", f"Separate dark and bright pixels of {_irows(m)} with an automatic threshold.", "Write Otsu's threshold method in C."], "stdio.h",
+            ["Count the pixels of each level.", "Try every threshold and compute the averages of both sides.", "Score it by the squared gap times both group sizes.", "Keep the best threshold and print the result."], code,
+            f"A good threshold leaves two groups whose averages are far apart, and neither group should be tiny. The best score belongs to {cut}: {len(lo)} dark pixels with the average {sum(lo) / len(lo):.2f} and {len(hi)} bright ones with {sum(hi) / len(hi):.2f}. The running sums make each try cheap, so one pass over the levels is enough. The method works best when the histogram has two clear hills.", "", out)
+
+
+def im_dither(R):
+    h, w = R.randint(3, 4), R.randint(6, 9)
+    base, d = R.randint(40, 200), R.randint(-20, 20)
+    m = [[_clamp(base + d * c, 0, 255) for c in range(w)] for _ in range(h)]
+    a = [list(r) for r in m]
+    out = []
+    q = lambda v: int(v / 16)
+    for r in range(h):
+        s = ""
+        for c in range(w):
+            v = a[r][c]
+            on = v >= 128
+            e = v - (255 if on else 0)
+            s += "#" if on else "."
+            if c + 1 < w:
+                a[r][c + 1] += q(e * 7)
+            if r + 1 < h:
+                if c > 0:
+                    a[r + 1][c - 1] += q(e * 3)
+                a[r + 1][c] += q(e * 5)
+                if c + 1 < w:
+                    a[r + 1][c + 1] += q(e)
+        out.append(s)
+    on = sum(s.count("#") for s in out)
+    if on in (0, h * w):
+        return None
+    code = _put(r'''#define H @h@
+#define W @w@
+
+int main(void) {
+    int a[H][W] = {
+@rows@
+    };
+    for (int r = 0; r < H; r++) {
+        for (int c = 0; c < W; c++) {
+            int on = a[r][c] >= 128;
+            int error = a[r][c] - (on ? 255 : 0);   /* what the pixel got wrong */
+            putchar(on ? '#' : '.');
+            if (c + 1 < W) {
+                a[r][c + 1] += error * 7 / 16;
+            }
+            if (r + 1 < H) {
+                if (c > 0) {
+                    a[r + 1][c - 1] += error * 3 / 16;
+                }
+                a[r + 1][c] += error * 5 / 16;
+                if (c + 1 < W) {
+                    a[r + 1][c + 1] += error / 16;
+                }
+            }
+        }
+        putchar('\n');
+    }
+    return 0;
+}
+''', h=h, w=w, rows=_grid(m))
+    mean = sum(map(sum, m)) / (h * w)
+    return ([f"Show a {h} x {w} gray image with the rows {_js(m[0], ' ')} in black and white using error diffusion.", f"Dither {h} rows of {_js(m[0], ' ')} to one bit per pixel (Floyd-Steinberg).", "Write Floyd-Steinberg dithering in C."], "stdio.h",
+            ["Round each pixel to black or white.", "Compute the error this makes.", "Pass 7/16 of it to the right and 3/16, 5/16 and 1/16 to the row below."], code,
+            f"Plain rounding would turn a gray area into a flat black or white one. Passing the error on makes neighbors compensate, so the share of white pixels follows the brightness: the average gray is {mean:.0f} of 255, about {100 * mean / 255:.0f}%, and {on} of {h * w} pixels are white. It is useful for displays and printers with only two colors.", "", "\n".join(out) + "\n")
+
+
+def im_resize(R):
+    h, w = R.randint(2, 3), R.randint(2, 4)
+    m = [[R.randint(0, 25) * 4 for _ in range(w)] for _ in range(h)]
+    if R.random() < 0.5:
+        H, W = R.randint(3, 6), R.randint(4, 8)
+        if (H, W) == (h, w):
+            return None
+        out = [[m[r * h // H][c * w // W] for c in range(W)] for r in range(H)]
+        code = _put(r'''#define H @h@
+#define W @w@
+#define NEW_H @H@
+#define NEW_W @W@
+
+int main(void) {
+    const int in[H][W] = {
+@rows@
+    };
+    for (int r = 0; r < NEW_H; r++) {
+        for (int c = 0; c < NEW_W; c++) {
+            printf("%4d", in[r * H / NEW_H][c * W / NEW_W]);    /* where the new pixel comes from */
+        }
+        printf("\n");
+    }
+    return 0;
+}
+''', h=h, w=w, H=H, W=W, rows=_grid(m))
+        return ([f"Resize the {h} x {w} image {_irows(m)} to {H} x {W} with the nearest pixel.", f"Scale {_irows(m)} to {H} rows and {W} columns without blending.", "Resize an image with nearest neighbor sampling in C."], "stdio.h",
+                ["Visit every pixel of the new image.", "Scale its position back to the old image.", "Copy that pixel."], code,
+                f"The loop runs over the new image, so no pixel is left empty. New row r comes from old row r * {h} / {H}, and the integer division drops the fraction. No new gray values appear, which keeps edges hard and makes the method fast, but enlarged images look blocky.", "", _show(out, "{:4d}"))
+    H, W = 2 * h - 1, 2 * w - 1
+    out = [[(m[r // 2][c // 2] + m[r // 2][(c + 1) // 2] + m[(r + 1) // 2][c // 2] + m[(r + 1) // 2][(c + 1) // 2]) // 4 for c in range(W)] for r in range(H)]
+    code = _put(r'''#define H @h@
+#define W @w@
+
+int main(void) {
+    const int in[H][W] = {
+@rows@
+    };
+    for (int r = 0; r < 2 * H - 1; r++) {
+        for (int c = 0; c < 2 * W - 1; c++) {
+            int up = r / 2, down = (r + 1) / 2, left = c / 2, right = (c + 1) / 2;
+            printf("%4d", (in[up][left] + in[up][right] + in[down][left] + in[down][right]) / 4);
+        }
+        printf("\n");
+    }
+    return 0;
+}
+''', h=h, w=w, rows=_grid(m))
+    return ([f"Enlarge the {h} x {w} image {_irows(m)} to {H} x {W} with bilinear interpolation.", f"Insert blended pixels between the pixels of {_irows(m)}.", "Double the resolution of an image with bilinear interpolation in C."], "stdio.h",
+            ["Keep the old pixels at the even positions.", "Average two neighbors for a pixel between them.", "Average four for a pixel in the middle of a square."], code,
+            f"At even positions both neighbors are the same pixel, so the formula returns the old value. Between {m[0][0]} and {m[0][1]} the new pixel is {out[0][1]}, and in the middle of the first square it is {out[1][1]}. Blending avoids the blocky look of copied pixels, but it also softens edges.", "", _show(out, "{:4d}"))
+
+
+def im_stretch(R):
+    n = R.randint(6, 10)
+    lo, hi = R.randint(20, 90), R.randint(110, 200)
+    x = [lo, hi] + [R.randint(lo, hi) for _ in range(n - 2)]
+    R.shuffle(x)
+    if R.random() < 0.5:
+        out = [((v - lo) * 255 + (hi - lo) // 2) // (hi - lo) for v in x]
+        code = _put(r'''int main(void) {
+    const int in[] = {@x@};
+    const int n = sizeof in / sizeof in[0];
+    int low = in[0], high = in[0];
+    for (int i = 1; i < n; i++) {
+        low = in[i] < low ? in[i] : low;
+        high = in[i] > high ? in[i] : high;
+    }
+    for (int i = 0; i < n; i++) {
+        int v = high > low ? ((in[i] - low) * 255 + (high - low) / 2) / (high - low) : in[i];
+        printf("%d -> %d\n", in[i], v);
+    }
+    return 0;
+}
+''', x=_js(x))
+        return ([f"Stretch the contrast of the pixels {_js(x)} to the full range 0 to 255.", f"Normalize the gray values {_js(x)} so that the darkest is 0 and the brightest is 255.", "Write contrast stretching in C."], "stdio.h",
+                ["Find the darkest and the brightest pixel.", "Subtract the darkest from each pixel.", "Scale to 0 to 255 with rounding."], code,
+                f"The pixels only use the range {lo} to {hi}, which is {hi - lo} levels. Moving and scaling spreads them over all 256 levels, so {lo} becomes 0 and {hi} becomes 255. The check for equal values avoids a division by 0 in a flat image. One extreme pixel can spoil the effect, so many programs ignore the outer 1% on both sides.", "", "".join(f"{a} -> {b}\n" for a, b in zip(x, out)))
+    g = R.choice([0.45, 0.5, 2.0, 2.2, 1.5])
+    v = [255 * (p / 255) ** g for p in x]
+    if any(abs(t % 1 - 0.5) < 1e-6 for t in v):
+        return None
+    out = [int(t + 0.5) for t in v]
+    code = _put(r'''int main(void) {
+    const int in[] = {@x@};
+    unsigned char table[256];
+    for (int i = 0; i < 256; i++) {                 /* compute each level only once */
+        table[i] = (unsigned char)(255 * pow(i / 255.0, @g@) + 0.5);
+    }
+    for (int i = 0; i < (int)(sizeof in / sizeof in[0]); i++) {
+        printf("%d -> %d\n", in[i], table[in[i]]);
+    }
+    return 0;
+}
+''', x=_js(x), g=g)
+    return ([f"Apply a gamma of {g} to the pixels {_js(x)} with a lookup table.", f"Correct the brightness of {_js(x)} with the power {g}.", "Write gamma correction with a lookup table in C."], "stdio.h math.h",
+            ["Scale each level to 0 to 1.", f"Raise it to the power {g} and scale back.", "Store all 256 results in a table.", "Look up every pixel."], code,
+            f"A power below 1 brightens the middle tones and one above 1 darkens them, while black and white stay fixed. With {g} the level {x[0]} becomes {out[0]}. An image has only 256 levels but maybe millions of pixels, so the table saves nearly all of the slow power calculations.", "", "".join(f"{a} -> {b}\n" for a, b in zip(x, out)))
+
+
+def im_pgm(R):
+    h, w, top = R.randint(2, 4), R.randint(3, 6), R.choice([9, 15, 99])
+    m = [[R.randint(0, top) for _ in range(w)] for _ in range(h)]
+    op = R.choice(["invert", "mirror", "rotate"])
+    out = {"invert": [[top - v for v in r] for r in m], "mirror": [r[::-1] for r in m], "rotate": [[m[h - 1 - c][r] for c in range(h)] for r in range(w)]}[op]
+    code = _put(r'''int main(void) {
+    char kind[3];
+    int w, h, top;
+    if (scanf("%2s %d %d %d", kind, &w, &h, &top) != 4 || strcmp(kind, "P2") != 0 || w < 1 || h < 1 || w > 64 || h > 64) {
+        puts("not a small plain gray image");
+        return 1;
+    }
+    int p[64][64];
+    for (int r = 0; r < h; r++) {
+        for (int c = 0; c < w; c++) {
+            if (scanf("%d", &p[r][c]) != 1 || p[r][c] < 0 || p[r][c] > top) {
+                puts("bad pixel");
+                return 1;
+            }
+        }
+    }
+    printf("P2\n%d %d\n%d\n", @size@, top);
+    for (int r = 0; r < @oh@; r++) {
+        for (int c = 0; c < @ow@; c++) {
+            printf(c ? " %d" : "%d", @px@);
+        }
+        printf("\n");
+    }
+    return 0;
+}
+''', size="h, w" if op == "rotate" else "w, h", oh="w" if op == "rotate" else "h", ow="h" if op == "rotate" else "w", px={"invert": "top - p[r][c]", "mirror": "p[r][w - 1 - c]", "rotate": "p[h - 1 - c][r]"}[op])
+    what = {"invert": "invert it", "mirror": "mirror it from left to right", "rotate": "rotate it by 90 degrees clockwise"}[op]
+    why = {"invert": f"Every pixel v becomes {top} - v, so dark and bright change places.", "mirror": f"Pixel c of a row comes from position {w} - 1 - c, so each row is read backwards.", "rotate": f"The image becomes {h} wide and {w} high, and the bottom left pixel {m[-1][0]} moves to the top left corner."}[op]
+    return ([f"Read a gray image in plain PGM format from the input, {what} and write it in the same format.", f"Read a plain text PGM image and {what}.", f"Load a text PGM image in C and {what}."], "stdio.h string.h",
+            ["Read the marker P2, the width, the height and the largest value.", "Check them before reading the pixels.", f"Compute the new pixels: {what}.", "Write the header and the rows."], code,
+            f"A plain PGM file is text: the marker P2, the width and height, the largest value and then the pixels row by row. That makes it the easiest image format for small programs. {why} The size is checked first, because the numbers come from outside and must not run past the array.", f"P2\n{w} {h}\n{top}\n" + "".join(_js(r, " ") + "\n" for r in m),
+            f"P2\n{len(out[0])} {len(out)}\n{top}\n" + "".join(_js(r, " ") + "\n" for r in out))
+
+
+def ih_framebuffer(R):
+    h, wb = R.randint(5, 7), 2
+    w = 8 * wb
+    x, y = R.randint(1, 7), R.randint(0, 2)
+    rw, rh = R.randint(3, 8), R.randint(3, h - y)
+    hollow = R.random() < 0.5
+    g = [["." for _ in range(w)] for _ in range(h)]
+    for r in range(y, y + rh):
+        for c in range(x, x + rw):
+            if not hollow or r in (y, y + rh - 1) or c in (x, x + rw - 1):
+                g[r][c] = "#"
+    first = "".join(g[y]).replace("#", "1").replace(".", "0")
+    code = _put(r'''#define WIDTH @w@
+#define HEIGHT @h@
+
+static volatile uint8_t frame[HEIGHT * WIDTH / 8];  /* simulated display memory, 1 bit per pixel */
+
+void set_pixel(int x, int y) {
+    if (x >= 0 && x < WIDTH && y >= 0 && y < HEIGHT) {
+        frame[y * WIDTH / 8 + x / 8] |= (uint8_t)(0x80 >> (x % 8));
+    }
+}
+
+int main(void) {
+    for (int y = @y@; y < @y@ + @rh@; y++) {
+        for (int x = @x@; x < @x@ + @rw@; x++) {
+@body@
+        }
+    }
+    printf("row @y@: %02X %02X\n", (unsigned)frame[@y@ * WIDTH / 8], (unsigned)frame[@y@ * WIDTH / 8 + 1]);
+    for (int y = 0; y < HEIGHT; y++) {              /* what the display would show */
+        for (int x = 0; x < WIDTH; x++) {
+            putchar(frame[y * WIDTH / 8 + x / 8] & (0x80 >> (x % 8)) ? '#' : '.');
+        }
+        putchar('\n');
+    }
+    return 0;
+}
+''', w=w, h=h, x=x, y=y, rw=rw, rh=rh, body=f"            if (y == {y} || y == {y + rh - 1} || x == {x} || x == {x + rw - 1}) {{\n                set_pixel(x, y);\n            }}" if hollow else "            set_pixel(x, y);")
+    shape = f"{'an outline' if hollow else 'a filled rectangle'} of {rw} x {rh} pixels at ({x}, {y})"
+    return ([f"Draw {shape} into a simulated {w} x {h} frame buffer with 1 bit per pixel.", f"Set pixels in a monochrome display memory of {w} x {h}: {shape}.", "Write to a 1-bit frame buffer in C."], "stdio.h stdint.h",
+            ["Reserve one bit per pixel.", "Find the byte from the row and x / 8.", "Set the bit counted from the left.", "Print the memory as the display would show it."], code,
+            f"Eight pixels share one byte, so the {w} x {h} display needs only {h * wb} bytes. The leftmost pixel is the highest bit, which is why the mask starts at 0x80 and moves right. Row {y} holds the bits {first[:8]} {first[8:]}. On a real board the array would be the display's own memory, and volatile tells the compiler to carry out every write.", "", f"row {y}: {int(first[:8], 2):02X} {int(first[8:], 2):02X}\n" + "".join("".join(r) + "\n" for r in g))
+
+
+def ih_linebuffer(R):
+    h, w = R.randint(4, 5), R.randint(5, 7)
+    m = _pic(R, h, w, 99)
+    out = [[sum(m[r - i][c - j] for i in range(3) for j in range(3)) // 9 for c in range(2, w)] for r in range(2, h)]
+    code = _put(r'''#define W @w@
+#define H @h@
+
+static const uint8_t sensor[H * W] = {              /* pixels in the order a camera sends them */
+@rows@
+};
+
+int main(void) {
+    uint8_t line[2][W] = {{0}};                     /* only the last two rows are stored */
+    uint8_t window[3][3] = {{0}};
+    for (int i = 0; i < H * W; i++) {
+        int x = i % W, y = i / W;
+        uint8_t pixel = sensor[i];                  /* one new pixel per clock */
+        for (int r = 0; r < 3; r++) {               /* move the window one step to the right */
+            window[r][0] = window[r][1];
+            window[r][1] = window[r][2];
+        }
+        window[0][2] = line[0][x];
+        window[1][2] = line[1][x];
+        window[2][2] = pixel;
+        line[0][x] = line[1][x];
+        line[1][x] = pixel;
+        if (x >= 2 && y >= 2) {                     /* the window lies fully inside the image */
+            int sum = 0;
+            for (int k = 0; k < 9; k++) {
+                sum += window[k / 3][k % 3];
+            }
+            printf("%3d%s", sum / 9, x == W - 1 ? "\n" : " ");
+        }
+    }
+    return 0;
+}
+''', w=w, h=h, rows=",\n".join("    " + _js(r) for r in m))
+    return ([f"Blur a {h} x {w} image that arrives pixel by pixel from a camera, storing only two lines. Pixels: {_irows(m)}", f"Simulate a streaming 3 x 3 filter with line buffers for the image {_irows(m)}.", "Write a line buffer filter for a camera stream in C."], "stdio.h stdint.h",
+            ["Keep the last two rows and a 3 x 3 window.", "Shift the window with every new pixel.", "Fill its right column from the line buffers and the new pixel.", "Output the average once the window is complete."], code,
+            f"A small camera chip often has no room for a whole picture. The filter never looks further back than two rows, so {2 * w} bytes and nine window values replace a full frame of {h * w}. In hardware all of this happens in parallel, one pixel per clock. The first two rows and columns only fill the buffers, so the output has {h - 2} x {w - 2} pixels.", "", "".join(" ".join(f"{v:3d}" for v in r) + "\n" for r in out))
+
+
+def ih_mosaic(R):
+    h, w = 2 * R.randint(1, 3), 2 * R.randint(2, 3)
+    m = [[R.randint(0, 255) for _ in range(w)] for _ in range(h)]
+    out = "".join(" ".join(f"({m[r][c]}, {(m[r][c + 1] + m[r + 1][c]) // 2}, {m[r + 1][c + 1]})" for c in range(0, w, 2)) + "\n" for r in range(0, h, 2))
+    code = _put(r'''#define H @h@
+#define W @w@
+
+int main(void) {
+    const int raw[H][W] = {                         /* rows of R G R G and G B G B */
+@rows@
+    };
+    for (int r = 0; r < H; r += 2) {
+        for (int c = 0; c < W; c += 2) {
+            int red = raw[r][c];
+            int green = (raw[r][c + 1] + raw[r + 1][c]) / 2;
+            int blue = raw[r + 1][c + 1];
+            printf("(%d, %d, %d)%s", red, green, blue, c + 2 < W ? " " : "\n");
+        }
+    }
+    return 0;
+}
+''', h=h, w=w, rows=_grid(m))
+    return ([f"Turn the raw color mosaic {_irows(m)} (pattern RG over GB) into RGB pixels of half the size.", f"Convert raw sensor data with red, green and blue filters into colors: {_irows(m)}", "Convert a raw color mosaic to RGB in C."], "stdio.h",
+            ["Walk over the raw image in 2 x 2 blocks.", "Take red from the top left and blue from the bottom right.", "Average the two green values."], code,
+            f"A light sensor cannot see color, so each cell sits under a red, green or blue filter. There are twice as many green cells, because the eye is most sensitive to green. The first block gives red {m[0][0]}, green ({m[0][1]} + {m[1][0]}) / 2 = {(m[0][1] + m[1][0]) // 2} and blue {m[1][1]}. Using whole blocks halves the resolution; to keep it, the missing colors of each cell are estimated from its neighbors.", "", out)
+
+
+def ih_pack(R):
+    px = [tuple(R.randint(0, 255) for _ in range(3)) for _ in range(R.randint(2, 5))]
+    out = ""
+    for r, g, b in px:
+        v = (r >> 3) << 11 | (g >> 2) << 5 | b >> 3
+        a, c, d = v >> 11, v >> 5 & 63, v & 31
+        out += f"({r}, {g}, {b}) -> 0x{v:04X} -> ({a << 3 | a >> 2}, {c << 2 | c >> 4}, {d << 3 | d >> 2})\n"
+    r, g, b = px[0]
+    code = _put(r'''uint16_t pack(int r, int g, int b) {                /* 5 bits red, 6 bits green, 5 bits blue */
+    return (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | b >> 3);
+}
+
+int main(void) {
+    const int pixels[][3] = {@px@};
+    for (int i = 0; i < (int)(sizeof pixels / sizeof pixels[0]); i++) {
+        const int *p = pixels[i];
+        unsigned v = pack(p[0], p[1], p[2]);
+        int r = v >> 11, g = v >> 5 & 63, b = v & 31;
+        r = r << 3 | r >> 2;                        /* repeat the top bits, so full stays 255 */
+        g = g << 2 | g >> 4;
+        b = b << 3 | b >> 2;
+        printf("(%d, %d, %d) -> 0x%04X -> (%d, %d, %d)\n", p[0], p[1], p[2], v, r, g, b);
+    }
+    return 0;
+}
+''', px=", ".join("{" + _js(p) + "}" for p in px))
+    return ([f"Pack the colors {', '.join(map(str, px))} into 16 bits (5 red, 6 green, 5 blue) for a small display and unpack them again.", f"Convert {', '.join(map(str, px))} to RGB565 and back.", "Convert RGB colors to 16-bit RGB565 in C."], "stdio.h stdint.h",
+            ["Drop the lowest bits of each color.", "Shift the three parts to their places and join them.", "Unpack with shifts and masks.", "Fill the missing low bits with the top bits."], code,
+            f"Small displays often use two bytes per pixel instead of three, which saves a third of the memory and of the transfer time. Green gets one bit more, because the eye sees green best. The color ({r}, {g}, {b}) loses its lowest bits and comes back slightly changed. Repeating the top bits when unpacking makes sure that 0 stays 0 and 255 stays 255.", "", out)
+
+
+def ih_dma(R):
+    w, h = R.randint(4, 6), R.randint(3, 6)
+    m = [[R.randint(0, 200) for _ in range(w)] for _ in range(h)]
+    code = _put(r'''#define LINE @w@
+#define LINES @h@
+
+static const uint8_t camera[LINES][LINE] = {
+@rows@
+};
+static uint8_t buffer[2][LINE];                     /* one fills while the other is processed */
+static volatile int ready = -1;                     /* set by the interrupt, cleared by main */
+
+static struct {                                     /* a made-up transfer unit */
+    uint8_t *to;
+    int left;
+    int active;
+} dma;
+
+void transfer_done(void) {                          /* interrupt: a full line has arrived */
+    ready = dma.active;
+    dma.active = 1 - dma.active;
+    dma.to = buffer[dma.active];
+    dma.left = LINE;
+}
+
+void hardware_step(int line, int x) {               /* the unit copies a byte without the processor */
+    *dma.to++ = camera[line][x];
+    if (--dma.left == 0) {
+        transfer_done();
+    }
+}
+
+int main(void) {
+    dma.to = buffer[0];
+    dma.left = LINE;
+    for (int line = 0; line < LINES; line++) {
+        for (int x = 0; x < LINE; x++) {
+            hardware_step(line, x);
+        }
+        if (ready >= 0) {
+            int which = ready, sum = 0;
+            ready = -1;
+            for (int x = 0; x < LINE; x++) {
+                sum += buffer[which][x];
+            }
+            printf("line %d from buffer %d: average %d\n", line, which, sum / LINE);
+        }
+    }
+    return 0;
+}
+''', w=w, h=h, rows=_grid(m, 4))
+    return ([f"Simulate a camera that sends {h} lines of {w} pixels through DMA into two alternating buffers, and print the average of each line. Pixels: {_irows(m)}", f"Use double buffering with a simulated DMA transfer for {h} camera lines.", "Simulate a DMA double buffer for a camera in C."], "stdio.h stdint.h",
+            ["Set the transfer unit to the first buffer.", "Let it copy one byte per step.", "Switch buffers in the interrupt when a line is complete.", "Process the finished buffer in the main loop."], code,
+            f"DMA moves data from a device to memory without the processor, which is only told when a line is complete. With two buffers the next line can arrive while the last one is still being processed, so no pixel is overwritten. The processing must take less time than one line. Here the {h} lines use the buffers 0 and 1 in turn, and the interrupt does nothing but swap them.", "", "".join(f"line {i} from buffer {i % 2}: average {sum(r) // w}\n" for i, r in enumerate(m)))
+
+
+def ih_exposure(R):
+    light, target, t = R.randint(2, 40), R.choice([100, 110, 118, 128]), R.choice([1, 2, 4, 8, 16, 32])
+    tol, lines, out, ok = R.choice([4, 6, 8]), 0, "", False
+    t0 = t
+    for i in range(1, 11):
+        b = min(255, light * t)
+        out += f"frame {i}: exposure {t}, brightness {b}\n"
+        if abs(b - target) <= tol:
+            ok = True
+            break
+        t = max(1, min(100, (t * target + b // 2) // b))
+        lines += 1
+    if not ok or lines < 1:
+        return None
+    code = _put(r'''#define TARGET @target@
+#define TOLERANCE @tol@
+
+int measure(int exposure) {                         /* simulated sensor: average brightness of a frame */
+    int level = @light@ * exposure;
+    return level > 255 ? 255 : level;               /* a full cell cannot get brighter */
+}
+
+int main(void) {
+    int exposure = @t@;
+    for (int frame = 1; frame <= 10; frame++) {
+        int level = measure(exposure);
+        printf("frame %d: exposure %d, brightness %d\n", frame, exposure, level);
+        if (abs(level - TARGET) <= TOLERANCE) {
+            puts("good");
+            return 0;
+        }
+        exposure = (exposure * TARGET + level / 2) / level;     /* brightness grows with time */
+        exposure = exposure < 1 ? 1 : exposure > 100 ? 100 : exposure;
+    }
+    puts("no setting fits");
+    return 0;
+}
+''', target=target, tol=tol, light=light, t=t0)
+    return ([f"Simulate automatic exposure for a camera: start with exposure {t0}, aim for brightness {target} and stop within {tol}. The scene gives {light} per exposure step.", f"Write an auto exposure loop that reaches brightness {target} from exposure {t0} (scene light {light}).", "Simulate the automatic exposure of a camera in C."], "stdio.h stdlib.h",
+            ["Measure the average brightness of a frame.", f"Stop if it is within {tol} of {target}.", "Otherwise scale the exposure by target / brightness.", "Keep it inside the allowed range."], code,
+            f"Brightness grows in proportion to the exposure time, so one good measurement is enough to compute the right setting. The loop ends at exposure {t}. " + ("The first frame was saturated at 255, so its true brightness was unknown and the loop needed another step. " if light * t0 > 255 and lines > 1 else "") + "The tolerance stops the setting from jumping back and forth all the time. Real cameras also change the exposure in smaller steps, so that the picture does not flicker.", "", out + "good\n")
+
+
+def ih_registers(R):
+    W, H = R.choice([(64, 48), (80, 60), (160, 120)])
+    x, y, w, h = 4 * R.randint(0, 5), 2 * R.randint(0, 8), 8 * R.randint(2, 5), 4 * R.randint(2, 7)
+    gain, flip = R.randint(1, 7), R.randint(0, 1)
+    bad = R.random() < 0.25
+    if bad:
+        x = W - w + 4
+    ctrl = 1 | flip << 1 | gain << 4
+    ok = x + w <= W and y + h <= H
+    code = _put(r'''/* made-up registers of a simulated camera */
+enum { REG_CTRL, REG_X, REG_Y, REG_WIDTH, REG_HEIGHT, REG_STATUS, REGS };
+#define CTRL_ON (1u << 0)
+#define CTRL_FLIP (1u << 1)
+#define CTRL_GAIN(g) ((unsigned)(g) << 4)           /* bits 4 to 6 */
+#define STATUS_READY (1u << 0)
+#define STATUS_ERROR (1u << 1)
+
+static uint16_t regs[REGS];
+
+void write_reg(int reg, unsigned value) {
+    regs[reg] = (uint16_t)value;
+    if (reg == REG_CTRL && value & CTRL_ON) {       /* the camera checks its window at the start */
+        int fits = regs[REG_X] + regs[REG_WIDTH] <= @W@ && regs[REG_Y] + regs[REG_HEIGHT] <= @H@;
+        regs[REG_STATUS] = fits ? STATUS_READY : STATUS_ERROR;
+    }
+}
+
+int main(void) {
+    write_reg(REG_X, @x@);
+    write_reg(REG_Y, @y@);
+    write_reg(REG_WIDTH, @w@);
+    write_reg(REG_HEIGHT, @h@);
+    write_reg(REG_CTRL, CTRL_ON | @flip@CTRL_GAIN(@gain@));     /* start last */
+    printf("control 0x%04X, status 0x%04X\n", (unsigned)regs[REG_CTRL], (unsigned)regs[REG_STATUS]);
+    if (regs[REG_STATUS] & STATUS_READY) {
+        printf("%d bytes per frame\n", regs[REG_WIDTH] * regs[REG_HEIGHT]);
+    } else {
+        puts("window does not fit");
+    }
+    return 0;
+}
+''', W=W, H=H, x=x, y=y, w=w, h=h, gain=gain, flip="CTRL_FLIP | " if flip else "")
+    return ([f"Set up a simulated {W} x {H} camera through registers: window {w} x {h} at ({x}, {y}), gain {gain}{', flipped' if flip else ''}.", f"Configure the window ({x}, {y}, {w}, {h}) and gain {gain} of a made-up camera and check its status.", "Configure a simulated camera through registers in C."], "stdio.h stdint.h",
+            ["Give every register and bit a name.", "Write the window first.", "Start the camera with the last write.", "Read the status before using the image."], code,
+            f"The control value 0x{ctrl:04X} is made of the on bit, {'the flip bit ' if flip else ''}and the gain {gain} shifted by four places. The camera is started last, because it uses whatever the other registers hold at that moment. " + (f"The window ends at column {x + w} and row {y + h}, which fits into {W} x {H}, so the ready bit is set." if ok else f"The window would end at column {x + w} and row {y + h}, outside of {W} x {H}, so the camera reports an error instead of sending wrong data.") + " Named bits make such code readable; bare numbers would hide what is switched on.", "",
+            f"control 0x{ctrl:04X}, status 0x{1 if ok else 2:04X}\n" + (f"{w * h} bytes per frame\n" if ok else "window does not fit\n"))
+
+
+IMAGES_KINDS = [(im_filter, 8), (im_sobel, 6), (im_median, 5), (im_equalize, 5), (im_morph, 6), (im_label, 5), (im_otsu, 5), (im_dither, 3), (im_resize, 5), (im_stretch, 5), (im_pgm, 5), (ih_framebuffer, 5), (ih_linebuffer, 5), (ih_mosaic, 4), (ih_pack, 4), (ih_dma, 4), (ih_exposure, 4), (ih_registers, 4)]
+
+IMAGES_QA = [   # (wordings, the last one kept for the test; answer; entries for ask_wordings())
+    (["How is an image stored in memory?", "What is a pixel?", "How do I find pixel (x, y) in an array?"],
+     "An image is a grid of numbers. A gray image has one number per pixel, usually 0 for black to 255 for white, and a color image has three, for red, green and blue. The rows follow each other in memory, so pixel (x, y) of a gray image is at position y * width + x.",
+     "@N a pixel // a gray image // a color image @D a gray image ~ a binary image @V store an image in C"),
+    (["What is convolution in image processing?", "How does a 3 x 3 kernel work?", "How do blur and sharpen filters work?"],
+     "A small grid of weights, the kernel, moves over the image. At each place the pixels below it are multiplied by the weights and added up to the new pixel. Equal weights blur, a strong middle with negative neighbors sharpens, and opposite signs on two sides find edges. Write the result to a second image, because the old pixels are still needed.",
+     "@N image convolution // a kernel in image processing @D blurring ~ sharpening @V blur an image in C // sharpen an image in C"),
+    (["What is the Sobel operator?", "How does edge detection work?", "How do I find edges in an image?"],
+     "An edge is a place where brightness changes quickly. The Sobel operator compares the pixels on the right with those on the left, and those below with those above, with double weight in the middle row or column. The two differences together give the strength and the direction of the edge. A threshold then turns the strengths into an edge map.",
+     "@N the Sobel operator // edge detection @V detect edges in C // write a Sobel filter in C"),
+    (["When is a median filter better than a blur?", "What is salt-and-pepper noise?", "How do I remove single wrong pixels?"],
+     "Salt-and-pepper noise means single pixels that are far too bright or too dark. A median filter replaces each pixel by the middle value of its neighborhood, so one extreme value has no influence. A blur would spread it over its neighbors. The median also keeps edges sharp, but it is slower, because the values must be sorted.",
+     "@N a median filter // salt-and-pepper noise @D a median filter ~ a mean filter @V remove noise from an image in C"),
+    (["What is histogram equalization?", "How do I improve the contrast of an image?", "What does an image histogram show?"],
+     "A histogram counts how many pixels have each brightness. In a flat image all counts sit close together. Contrast stretching scales the darkest pixel to 0 and the brightest to 255. Histogram equalization goes further: it uses the running sum of the counts as the new brightness, which gives common levels more room.",
+     "@N histogram equalization // an image histogram @D contrast stretching ~ histogram equalization @V improve the contrast of an image in C"),
+    (["What are erosion and dilation?", "What is morphological opening?", "How do I remove small specks from a binary image?"],
+     "Erosion keeps a pixel only if its whole neighborhood is set, so shapes shrink and specks vanish. Dilation sets a pixel if any neighbor is set, so shapes grow and holes close. Erosion followed by dilation is called opening and removes specks. The other order is called closing and fills gaps.",
+     "@N erosion // dilation // morphological opening @D erosion ~ dilation // opening ~ closing @V erode a binary image in C"),
+    (["How do I choose a threshold for an image?", "What is Otsu's method?", "How do I turn a gray image into black and white?"],
+     "A threshold turns gray into black and white: pixels above it become white. Otsu's method finds it from the histogram. It tries every value and keeps the one for which the average brightness of the two groups lies furthest apart, weighted by their sizes. With uneven light, a separate threshold for each area works better.",
+     "@N image thresholding // Otsu's method @D a fixed threshold ~ an automatic threshold @V threshold an image in C"),
+    (["What are connected components in an image?", "How do I count objects in a binary image?", "What does labeling an image mean?"],
+     "Connected components are groups of set pixels that touch each other. Scan the image, and when an unvisited set pixel appears, mark its whole group with a flood fill and count one more object. With four neighbors only sides count, with eight neighbors corners count too. The number of pixels in a group is the area of the object.",
+     "@N connected components // image labeling @V count objects in an image in C"),
+    (["What is the difference between nearest and bilinear resizing?", "How do I resize an image?", "Why does an enlarged image look blocky?"],
+     "Go through the pixels of the new image and scale each position back to the old one. Nearest sampling copies the closest pixel, which is fast but looks blocky. Bilinear sampling blends the four pixels around the position, which looks smoother and a little softer. When shrinking a lot, average all covered pixels, otherwise fine details turn into noise.",
+     "@N bilinear interpolation // nearest neighbor sampling @D nearest neighbor sampling ~ bilinear interpolation @V resize an image in C"),
+    (["What is a frame buffer?", "How does a display get its pixels?", "How do I draw on a small display?"],
+     "A frame buffer is the memory that holds the picture a display shows. The program writes pixels there and the display hardware reads them again and again. A black and white display packs eight pixels into a byte, so a pixel is set with a mask. With two buffers, a new picture can be drawn unseen and then swapped in without flicker.",
+     "@N a frame buffer // double buffering @V write to a frame buffer in C // draw on a monochrome display"),
+    (["Why do camera chips use line buffers?", "How can an image be filtered without storing it?", "What is a line buffer?"],
+     "A camera sends its pixels row by row. A 3 x 3 filter only needs the current row and the two before it, so storing two lines is enough. A small window moves along with each new pixel. This saves memory and gives the result with a delay of about one line instead of a whole picture.",
+     "@N a line buffer // a streaming filter @D a line buffer ~ a frame buffer @V filter a camera stream in C"),
+    (["What is a color filter mosaic?", "How does a camera sensor see color?", "Why are there more green cells in a camera sensor?"],
+     "The cells of a light sensor only measure brightness. Tiny color filters in front of them let each cell see red, green or blue, in a repeating 2 x 2 pattern with two green cells. The two missing colors of each cell are estimated from its neighbors. Green appears twice because the eye notices details in green best.",
+     "@N a color filter mosaic // demosaicing @V convert raw sensor data to RGB in C"),
+    (["What is DMA used for with a camera?", "What does DMA mean?", "Why are two buffers used with DMA?"],
+     "DMA means direct memory access: a hardware unit copies data between a device and memory without the processor. A camera sends too many pixels for an interrupt per byte, so the unit fills a buffer and reports only when it is full. With two buffers, one fills while the program works on the other, so nothing gets lost.",
+     "@N DMA // direct memory access @D DMA ~ interrupts @V use two buffers with DMA"),
+    (["What is RGB565?", "Why do small displays use 16-bit color?", "How do I pack a color into two bytes?"],
+     "RGB565 stores a color in 16 bits: 5 for red, 6 for green and 5 for blue. It needs two bytes instead of three, which saves memory and transfer time on small displays. Pack it with (r >> 3) << 11 | (g >> 2) << 5 | b >> 3. The lowest bits are lost, which can show as steps in smooth areas.",
+     "@N RGB565 // 16-bit color @D RGB565 ~ 24-bit color @V pack a color into 16 bits in C"),
+]
+
+
+def make_images(seed, tests, taken):
+    """Image processing and simulated image hardware: (documents, test items, checks to run)."""
+    return make_area(seed, 441, "images", IMAGES_KINDS, IMAGES_QA, 3000, 110, 16, tests, taken)
+
+
+# ----------------------------------------------------------------------------- computer vision, with simulated vision hardware
+# Written for this dataset: shapes, boxes and lines only, with invented sensors and motors. No people, faces or plates.
+def _vgrid(rows, pad=4):
+    return ",\n".join(" " * pad + f'"{r}"' for r in rows)
+
+
+def _vt(m):
+    return "; ".join(_js(r, " ") for r in m)
+
+
+def _tdiv(a, b):
+    """Division as in C, toward zero."""
+    return abs(a) // abs(b) * (1 if (a < 0) == (b < 0) else -1)
+
+
+def cv_match(R):
+    h, w, k = R.randint(4, 5), R.randint(5, 7), 2
+    m = [[R.randint(0, 9) for _ in range(w)] for _ in range(h)]
+    r0, c0 = R.randint(0, h - k), R.randint(0, w - k)
+    t = [[_v if R.random() < 0.7 else max(0, _v - 1) for _v in m[r0 + i][c0:c0 + k]] for i in range(k)]
+    sc = {(r, c): sum(abs(m[r + i][c + j] - t[i][j]) for i in range(k) for j in range(k)) for r in range(h - k + 1) for c in range(w - k + 1)}
+    best = min(sc.values())
+    if list(sc.values()).count(best) > 1:
+        return None
+    r, c = min(sc, key=sc.get)
+    code = _put(r'''#define H @h@
+#define W @w@
+#define K 2
+
+int main(void) {
+    const int image[H][W] = {
+@rows@
+    };
+    const int part[K][K] = {{@a@}, {@b@}};
+    int best = INT_MAX, row = 0, col = 0;
+    for (int r = 0; r + K <= H; r++) {
+        for (int c = 0; c + K <= W; c++) {
+            int diff = 0;
+            for (int i = 0; i < K; i++) {
+                for (int j = 0; j < K; j++) {
+                    diff += abs(image[r + i][c + j] - part[i][j]);
+                }
+            }
+            if (diff < best) {
+                best = diff;
+                row = r;
+                col = c;
+            }
+        }
+    }
+    printf("best match at row %d, column %d, difference %d\n", row, col, best);
+    return 0;
+}
+''', h=h, w=w, rows=_grid(m), a=_js(t[0]), b=_js(t[1]))
+    return ([f"Find the pattern {_vt(t)} in the image {_vt(m)} by template matching.", f"Where in {_vt(m)} does the 2 x 2 pattern {_vt(t)} fit best?", "Write template matching in C."], "stdio.h stdlib.h limits.h",
+            ["Place the pattern at every possible position.", "Add up the absolute differences of the pixels.", "Remember the position with the smallest sum."], code,
+            f"A perfect match has the difference 0. The best place here is row {r}, column {c} with the difference {best}" + (", so the pattern occurs there exactly. " if best == 0 else ", so the pattern is found although it is not identical. ") + f"The program compares {len(sc)} positions with {k * k} pixels each. This simple method fails when the object is turned, resized or lit differently, because it compares raw brightness.", "", f"best match at row {r}, column {c}, difference {best}\n")
+
+
+def cv_integral(R):
+    h, w = R.randint(3, 5), R.randint(4, 6)
+    m = [[R.randint(0, 9) for _ in range(w)] for _ in range(h)]
+    q = []
+    for _ in range(3):
+        r0, c0 = R.randint(0, h - 1), R.randint(0, w - 1)
+        q.append((r0, c0, R.randint(r0, h - 1), R.randint(c0, w - 1)))
+    S = lambda r, c: sum(sum(x[:c]) for x in m[:r])
+    s = [sum(sum(x[b:d + 1]) for x in m[a:c + 1]) for a, b, c, d in q]
+    a, b, c, d = q[0]
+    code = _put(r'''#define H @h@
+#define W @w@
+
+int main(void) {
+    const int in[H][W] = {
+@rows@
+    };
+    const int box[][4] = {@q@};       /* top, left, bottom, right */
+    int s[H + 1][W + 1] = {{0}};                    /* s[r][c]: sum of everything above and to the left */
+    for (int r = 0; r < H; r++) {
+        for (int c = 0; c < W; c++) {
+            s[r + 1][c + 1] = in[r][c] + s[r][c + 1] + s[r + 1][c] - s[r][c];
+        }
+    }
+    for (int i = 0; i < (int)(sizeof box / sizeof box[0]); i++) {
+        const int *b = box[i];
+        int sum = s[b[2] + 1][b[3] + 1] - s[b[0]][b[3] + 1] - s[b[2] + 1][b[1]] + s[b[0]][b[1]];
+        printf("rows %d-%d, columns %d-%d: %d\n", b[0], b[2], b[1], b[3], sum);
+    }
+    return 0;
+}
+''', h=h, w=w, rows=_grid(m), q=", ".join("{" + _js(x) + "}" for x in q))
+    return ([f"Build an integral image of {_vt(m)} and use it to add up the boxes (top, left, bottom, right) {', '.join(map(str, q))}.", f"Compute box sums of {_vt(m)} in constant time with a summed-area table.", "Write an integral image (summed-area table) in C."], "stdio.h",
+            ["Add an empty row and column of zeros.", "Fill the table from the pixel, the sums above and to the left.", "Compute each box from four table entries."], code,
+            f"After one pass over the image, the sum of any box costs only four reads, no matter how large it is. For the first box the parts above and to the left are taken away: {S(c + 1, d + 1)} - {S(a, d + 1)} - {S(c + 1, b)} + {S(a, b)} = {s[0]}. The corner is added again because it was subtracted twice. This makes blurs with large windows and searches for bright areas fast.", "", "".join(f"rows {a}-{c}, columns {b}-{d}: {v}\n" for (a, b, c, d), v in zip(q, s)))
+
+
+def _iou(a, b):
+    i = max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    return i, (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i
+
+
+def cv_overlap(R):
+    def box():
+        x, y = R.randint(0, 10), R.randint(0, 10)
+        return (x, y, x + R.randint(4, 12), y + R.randint(4, 12))
+    a, b = box(), box()
+    i, u = _iou(a, b)
+    if a == b:
+        return None
+    code = _put(r'''typedef struct {
+    int left, top, right, bottom;
+} Box;
+
+int area(Box b) {
+    return b.right > b.left && b.bottom > b.top ? (b.right - b.left) * (b.bottom - b.top) : 0;
+}
+
+int main(void) {
+    const Box a = {@a@}, b = {@b@};
+    Box both = {                                    /* the part that lies in both boxes */
+        a.left > b.left ? a.left : b.left, a.top > b.top ? a.top : b.top,
+        a.right < b.right ? a.right : b.right, a.bottom < b.bottom ? a.bottom : b.bottom
+    };
+    int shared = area(both), all = area(a) + area(b) - shared;
+    printf("shared %d, together %d, overlap %.3f\n", shared, all, (double)shared / all);
+    return 0;
+}
+''', a=_js(a), b=_js(b))
+    return ([f"Compute the overlap (intersection over union) of the boxes {a} and {b}, given as left, top, right, bottom.", f"How much do the boxes {a} and {b} overlap?", "Compute intersection over union of two boxes in C."], "stdio.h",
+            ["Take the larger left and top and the smaller right and bottom.", "Compute the shared area, which is 0 if the boxes are apart.", "Subtract it once from the sum of both areas.", "Divide shared by total."], code,
+            (f"The boxes share an area of {i}. Adding both areas counts this part twice, so it is subtracted once, which leaves {u}. The overlap is {i} / {u} = {i / u:.3f}. " if i else "The boxes do not touch, so the shared area is 0 and the overlap is 0 as well. ") + "The value lies between 0 for separate boxes and 1 for identical ones, whatever their size. Object detectors use it to compare a found box with the correct one.", "", f"shared {i}, together {u}, overlap {i / u:.3f}\n")
+
+
+def cv_suppress(R):
+    n, boxes = R.randint(4, 6), []
+    base = [(R.randint(0, 6), R.randint(0, 6)), (R.randint(20, 28), R.randint(0, 12))]
+    for i in range(n):
+        x, y = base[i % 2]
+        x, y = x + R.randint(0, 3), y + R.randint(0, 3)
+        boxes.append((x, y, x + R.randint(9, 12), y + R.randint(9, 12)))
+    score = R.sample(range(40, 99), n)
+    alive, out, kept, gone = [True] * n, "", [], 0
+    while any(alive):
+        b = max((i for i in range(n) if alive[i]), key=lambda i: score[i])
+        kept.append(b)
+        out += f"keep box {b} with score {score[b]}\n"
+        alive[b] = False
+        for j in range(n):
+            if alive[j]:
+                i, u = _iou(boxes[b], boxes[j])
+                if 2 * i > u:
+                    alive[j] = False
+                    gone += 1
+    if gone == 0:
+        return None
+    code = _put(r'''#define N @n@
+
+typedef struct {
+    int left, top, right, bottom, score;
+} Box;
+
+int overlap_is_large(Box a, Box b) {                /* more than half of the joined area is shared */
+    int w = (a.right < b.right ? a.right : b.right) - (a.left > b.left ? a.left : b.left);
+    int h = (a.bottom < b.bottom ? a.bottom : b.bottom) - (a.top > b.top ? a.top : b.top);
+    if (w <= 0 || h <= 0) {
+        return 0;
+    }
+    int all = (a.right - a.left) * (a.bottom - a.top) + (b.right - b.left) * (b.bottom - b.top) - w * h;
+    return 2 * w * h > all;
+}
+
+int main(void) {
+    const Box box[N] = {
+@rows@
+    };
+    int removed[N] = {0};
+    for (;;) {
+        int best = -1;
+        for (int i = 0; i < N; i++) {
+            if (!removed[i] && (best < 0 || box[i].score > box[best].score)) {
+                best = i;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        printf("keep box %d with score %d\n", best, box[best].score);
+        removed[best] = 1;
+        for (int i = 0; i < N; i++) {
+            if (!removed[i] && overlap_is_large(box[best], box[i])) {
+                removed[i] = 1;                     /* the same object, found with a lower score */
+            }
+        }
+    }
+    return 0;
+}
+''', n=n, rows=_grid([b + (s,) for b, s in zip(boxes, score)]))
+    lst = ", ".join(f"{b} score {s}" for b, s in zip(boxes, score))
+    return ([f"Remove duplicate detections with non-maximum suppression (overlap above 0.5): {lst}.", f"Keep only the best box per object: {lst}.", "Write non-maximum suppression in C."], "stdio.h",
+            ["Pick the box with the highest score that is left and keep it.", "Remove all boxes that overlap it by more than half.", "Repeat until no box is left."], code,
+            f"A detector often reports the same object several times with slightly shifted boxes. The best box, number {kept[0]}, wins, and its near copies are dropped. In total {len(kept)} of {n} boxes stay and {gone} {'are' if gone > 1 else 'is'} removed. The test 2 * shared > total means an overlap above 0.5 and avoids fractions. A lower limit would remove more boxes, but it could also delete a second object standing close by.", "", out)
+
+
+def cv_motion(R):
+    h, w = R.randint(4, 6), R.randint(6, 9)
+    a = [[R.randint(10, 14) for _ in range(w)] for _ in range(h)]
+    b = [[v + R.randint(-2, 2) for v in r] for r in a]
+    r0, c0 = R.randint(0, h - 3), R.randint(0, w - 3)
+    r1, c1 = r0 + R.randint(1, 2), c0 + R.randint(1, 2)
+    move = R.random() < 0.8
+    if move:
+        for r in range(r0, r1 + 1):
+            for c in range(c0, c1 + 1):
+                b[r][c] = R.randint(30, 40)
+    lim = R.choice([6, 8, 10])
+    p = [(r, c) for r in range(h) for c in range(w) if abs(a[r][c] - b[r][c]) > lim]
+    out = "no motion\n" if not p else f"{len(p)} pixels changed, box rows {min(x[0] for x in p)}-{max(x[0] for x in p)}, columns {min(x[1] for x in p)}-{max(x[1] for x in p)}\n"
+    code = _put(r'''#define H @h@
+#define W @w@
+#define LIMIT @lim@
+
+int main(void) {
+    const int before[H][W] = {
+@a@
+    };
+    const int now[H][W] = {
+@b@
+    };
+    int n = 0, top = H, left = W, bottom = -1, right = -1;
+    for (int r = 0; r < H; r++) {
+        for (int c = 0; c < W; c++) {
+            if (abs(now[r][c] - before[r][c]) > LIMIT) {
+                n++;
+                top = r < top ? r : top;
+                bottom = r;
+                left = c < left ? c : left;
+                right = c > right ? c : right;
+            }
+        }
+    }
+    if (n == 0) {
+        puts("no motion");
+    } else {
+        printf("%d pixels changed, box rows %d-%d, columns %d-%d\n", n, top, bottom, left, right);
+    }
+    return 0;
+}
+''', h=h, w=w, lim=lim, a=_grid(a), b=_grid(b))
+    return ([f"Compare two {h} x {w} frames and print a box around the pixels that changed by more than {lim}. Before: {_vt(a)}. Now: {_vt(b)}.", f"Detect motion between the frames {_vt(a)} and {_vt(b)} with a limit of {lim}.", "Detect motion by frame differencing in C."], "stdio.h stdlib.h",
+            ["Subtract the old frame from the new one, pixel by pixel.", f"Ignore differences up to {lim} as noise.", "Grow a box around all changed pixels."], code,
+            f"Sensor noise changes every pixel a little, so small differences are ignored. " + (f"The object is much brighter than the background, so {len(p)} pixels pass the limit, and the box is where something appeared or moved." if p else "All differences here stay within the limit, so nothing moved.") + " A limit that is too low reports noise, and one that is too high misses objects similar to the background. An object that stands still disappears from the difference, which is why longer observation uses a learned background instead.", "", out)
+
+
+def cv_background(R):
+    n, a = R.randint(6, 9), R.choice([4, 8])
+    x = [R.randint(50, 60) for _ in range(n)]
+    at = R.randint(3, n - 2)
+    x[at] = R.randint(120, 200)
+    lim = R.choice([20, 25, 30])
+    bg, out = x[0] * 16, ""
+    hits = []
+    for i, v in enumerate(x):
+        d = abs(v - bg // 16)
+        f = d > lim
+        out += f"frame {i}: pixel {v}, background {bg // 16}{' -> object' if f else ''}\n"
+        if f:
+            hits.append(i)
+        else:
+            bg += _tdiv(v * 16 - bg, a)
+    if hits != [at]:
+        return None
+    code = _put(r'''#define LIMIT @lim@
+
+int main(void) {
+    const int pixel[] = {@x@};       /* one place in the image over time */
+    int background = pixel[0] * 16;                 /* 4 extra bits keep small changes */
+    for (int i = 0; i < (int)(sizeof pixel / sizeof pixel[0]); i++) {
+        int object = abs(pixel[i] - background / 16) > LIMIT;
+        printf("frame %d: pixel %d, background %d%s\n", i, pixel[i], background / 16, object ? " -> object" : "");
+        if (!object) {
+            background += (pixel[i] * 16 - background) / @a@;    /* follow slow changes */
+        }
+    }
+    return 0;
+}
+''', lim=lim, x=_js(x), a=a)
+    return ([f"Learn the background of a pixel with the values {_js(x)} and report frames that differ by more than {lim}. Move the background by 1/{a} of the difference per frame.", f"Detect objects in front of a slowly changing background for the pixel values {_js(x)}.", "Write background subtraction with a running average in C."], "stdio.h stdlib.h",
+            ["Start with the first value as the background.", f"Report an object if the pixel differs by more than {lim}.", f"Otherwise move the background by 1/{a} of the difference."], code,
+            f"The background slowly follows the pixel, so daylight changes do not trigger an alarm. In frame {at} the value jumps to {x[at]}, far from the learned level, and is reported. That frame is not used for learning, otherwise the object would become part of the background. A real program keeps one such average per pixel. The factor 16 keeps fractions without floating point.", "", out)
+
+
+def cv_block(R):
+    h, w, k = 6, R.randint(7, 9), 2
+    a = [[R.randint(0, 9) for _ in range(w)] for _ in range(h)]
+    dy, dx = R.randint(-2, 2), R.randint(-2, 2)
+    b = [[a[r - dy][c - dx] if 0 <= r - dy < h and 0 <= c - dx < w else R.randint(0, 9) for c in range(w)] for r in range(h)]
+    r0, c0 = 2, R.randint(2, w - 4)
+    sc = {(y, x): sum(abs(a[r0 + i][c0 + j] - b[r0 + y + i][c0 + x + j]) for i in range(k) for j in range(k)) for y in range(-2, 3) for x in range(-2, 3)}
+    if list(sc.values()).count(0) != 1:
+        return None
+    code = _put(r'''#define H @h@
+#define W @w@
+#define K 2                                         /* block size */
+#define REACH 2                                     /* how far the block may have moved */
+
+int main(void) {
+    const int before[H][W] = {
+@a@
+    };
+    const int now[H][W] = {
+@b@
+    };
+    int best = INT_MAX, down = 0, right = 0;
+    for (int dy = -REACH; dy <= REACH; dy++) {
+        for (int dx = -REACH; dx <= REACH; dx++) {
+            int diff = 0;
+            for (int i = 0; i < K; i++) {
+                for (int j = 0; j < K; j++) {
+                    diff += abs(before[@r@ + i][@c@ + j] - now[@r@ + dy + i][@c@ + dx + j]);
+                }
+            }
+            if (diff < best) {
+                best = diff;
+                down = dy;
+                right = dx;
+            }
+        }
+    }
+    printf("block (@r@, @c@) moved %d down and %d right, difference %d\n", down, right, best);
+    return 0;
+}
+''', h=h, w=w, a=_grid(a), b=_grid(b), r=r0, c=c0)
+    return ([f"Find how the 2 x 2 block at row {r0}, column {c0} moved between two frames, searching up to 2 pixels in each direction. Before: {_vt(a)}. Now: {_vt(b)}.", f"Estimate the motion of the block at ({r0}, {c0}) by block matching.", "Write block matching for motion estimation in C."], "stdio.h stdlib.h limits.h",
+            ["Take the block from the old frame.", "Compare it with every shifted place in the new frame.", "Keep the shift with the smallest difference."], code,
+            f"The search tries 5 * 5 = 25 shifts. At {dy} down and {dx} right all four pixels agree, so the block moved there; a negative number means up or left. Doing this for all blocks gives a field of motion arrows, which helps to compress video and to steady a shaky picture. In flat areas many shifts fit equally well, so blocks with some texture work best.", "", f"block ({r0}, {c0}) moved {dy} down and {dx} right, difference 0\n")
+
+
+def cv_stereo(R):
+    w, d = R.randint(10, 14), R.randint(1, 4)
+    left = [R.randint(0, 99) for _ in range(w)]
+    right = [left[i + d] if i + d < w else R.randint(0, 99) for i in range(w)]
+    p = R.randint(5, w - 2)
+    sc = [sum(abs(left[p + j] - right[p + j - s]) for j in (-1, 0, 1)) for s in range(5) if p - 1 - s >= 0]
+    if sc.count(min(sc)) > 1 or len(sc) < 5:
+        return None
+    f, b = R.choice([200, 400, 500, 600]), R.choice([5, 6, 8, 10])
+    code = _put(r'''#define W @w@
+
+int main(void) {
+    const int left[W] = {@l@};
+    const int right[W] = {@r@};
+    const int x = @p@, focal = @f@, base = @b@;           /* focal length in pixels, camera distance in cm */
+    int best = 0, least = INT_MAX;
+    for (int shift = 0; shift <= 4; shift++) {      /* the right camera sees things further left */
+        int diff = 0;
+        for (int j = -1; j <= 1; j++) {
+            diff += abs(left[x + j] - right[x + j - shift]);
+        }
+        if (diff < least) {
+            least = diff;
+            best = shift;
+        }
+    }
+    printf("shift %d pixels, distance %d cm\n", best, best > 0 ? focal * base / best : -1);
+    return 0;
+}
+''', w=w, l=_js(left), r=_js(right), p=p, f=f, b=b)
+    return ([f"Estimate the distance of the point at x = {p} from two camera rows, left {_js(left)} and right {_js(right)}, with focal length {f} pixels and camera distance {b} cm.", f"Compute stereo depth for pixel {p}: left row {_js(left)}, right row {_js(right)}.", "Compute depth from two camera images in C."], "stdio.h stdlib.h limits.h",
+            ["Take three pixels around the point in the left row.", "Slide them over the right row by 0 to 4 pixels.", "Keep the shift with the smallest difference.", "Compute distance = focal length * camera distance / shift."], code,
+            f"Two cameras side by side see a near object at clearly different places and a far one at almost the same place. Here the pixels agree at a shift of {d}, so the distance is {f} * {b} / {d} = {f * b // d} cm. The shift is a whole number, so far objects are measured roughly: one pixel more or less changes the result a lot. A shift of 0 would mean very far away.", "", f"shift {d} pixels, distance {f * b // d} cm\n")
+
+
+def cv_shape(R):
+    h, w = R.randint(5, 7), R.randint(8, 11)
+    g = [["."] * w for _ in range(h)]
+    r0, c0 = R.randint(0, h - 4), R.randint(0, w - 5)
+    kind = R.choice(["box", "bar", "corner", "slope"])
+    for i in range(4):
+        for j in range(5):
+            if kind == "box" and i < 3 and j < 3 or kind == "bar" and i == 1 or kind == "corner" and (i == 3 or j == 0) or kind == "slope" and j == i:
+                g[r0 + i][c0 + j] = "#"
+    p = [(r, c) for r in range(h) for c in range(w) if g[r][c] == "#"]
+    n = len(p)
+    my, mx = sum(r for r, _ in p) / n, sum(c for _, c in p) / n
+    xx, yy, xy = sum((c - mx) ** 2 for _, c in p), sum((r - my) ** 2 for r, _ in p), sum((c - mx) * (r - my) for r, c in p)
+    ang = 0.5 * math.atan2(2 * xy, xx - yy) * 180 / math.pi if abs(xy) > 1e-9 or abs(xx - yy) > 1e-9 else None
+    m = ["".join(r) for r in g]
+    line = "no main direction\n" if ang is None else f"direction {ang + 0.0 if abs(ang) > 0.05 else 0.0:.1f} degrees\n"
+    code = _put(r'''#define H @h@
+#define W @w@
+
+int main(void) {
+    static const char *image[H] = {
+@rows@
+    };
+    double n = 0, mx = 0, my = 0, xx = 0, yy = 0, xy = 0;
+    for (int pass = 0; pass < 2; pass++) {          /* first the center, then the spread around it */
+        for (int r = 0; r < H; r++) {
+            for (int c = 0; c < W; c++) {
+                if (image[r][c] != '#') {
+                    continue;
+                }
+                if (pass == 0) {
+                    n++;
+                    mx += c;
+                    my += r;
+                } else {
+                    xx += (c - mx) * (c - mx);
+                    yy += (r - my) * (r - my);
+                    xy += (c - mx) * (r - my);
+                }
+            }
+        }
+        if (pass == 0) {
+            mx /= n;
+            my /= n;
+        }
+    }
+    printf("area %.0f, center row %.2f, column %.2f\n", n, my, mx);
+    if (fabs(xy) < 1e-9 && fabs(xx - yy) < 1e-9) {
+        puts("no main direction");
+    } else {
+        printf("direction %.1f degrees\n", 0.5 * atan2(2 * xy, xx - yy) * 180 / acos(-1));
+    }
+    return 0;
+}
+''', h=h, w=w, rows=_vgrid(m, 8))
+    return ([f"Compute the area, the center and the main direction of the shape in {' '.join(m)}.", f"Find the centroid and orientation of the # pixels in {' '.join(m)}.", "Compute the centroid and orientation of a shape with image moments in C."], "stdio.h math.h",
+            ["Average the positions of all set pixels.", "Add up squared distances from this center along both axes, and the mixed product.", "Compute the angle of the longest direction."], code,
+            f"The shape has {n} pixels, and their average position is its center, row {my:.2f} and column {mx:.2f}. The spread around the center tells the direction: " + ("it is the same in all directions here, so there is no main one." if ang is None else f"the shape is longest at an angle of {abs(ang):.1f} degrees to the horizontal" + (", measured downward because the row number grows downward." if ang > 0.05 else ", upward to the right." if ang < -0.05 else ".")) + " A robot arm can use the center to grip a part and the angle to turn its gripper.", "", f"area {n}, center row {my:.2f}, column {mx:.2f}\n{line}")
+
+
+def cv_corner(R):
+    n = 7
+    k = R.choice(["corner", "edge", "flat"])
+    v, u = R.randint(5, 9), R.randint(0, 2)
+    m = [[v if (k == "corner" and r >= 3 and c >= 3) or (k == "edge" and c >= 3) or k == "flat" else u for c in range(n)] for r in range(n)]
+    if R.random() < 0.5:
+        m = [r[::-1] for r in m]
+    if R.random() < 0.5:
+        m = m[::-1]
+    if R.random() < 0.4:
+        m = [list(r) for r in zip(*m)]
+    xx = yy = xy = 0
+    for r in range(2, 5):
+        for c in range(2, 5):
+            dx, dy = m[r][c + 1] - m[r][c - 1], m[r + 1][c] - m[r - 1][c]
+            xx, yy, xy = xx + dx * dx, yy + dy * dy, xy + dx * dy
+    det, tr = xx * yy - xy * xy, xx + yy
+    s = 100 * det - 4 * tr * tr
+    kind = "corner" if s > 1000 else "edge" if s < -1000 else "flat"
+    if kind != k:
+        return None
+    code = _put(r'''int main(void) {
+    const int p[7][7] = {
+@rows@
+    };
+    long xx = 0, yy = 0, xy = 0;
+    for (int r = 2; r <= 4; r++) {                  /* the 3 x 3 window in the middle */
+        for (int c = 2; c <= 4; c++) {
+            int dx = p[r][c + 1] - p[r][c - 1], dy = p[r + 1][c] - p[r - 1][c];
+            xx += dx * dx;
+            yy += dy * dy;
+            xy += dx * dy;
+        }
+    }
+    long score = 100 * (xx * yy - xy * xy) - 4 * (xx + yy) * (xx + yy);     /* Harris score times 100 */
+    const char *kind = score > 1000 ? "corner" : score < -1000 ? "edge" : "flat";
+    printf("xx %ld, yy %ld, xy %ld, score %ld: %s\n", xx, yy, xy, score, kind);
+    return 0;
+}
+''', rows=_grid(m))
+    return ([f"Decide whether the middle of the 7 x 7 image {_vt(m)} is a corner, an edge or flat, using the Harris score.", f"Compute the Harris corner score of {_vt(m)}.", "Write a Harris corner detector for one window in C."], "stdio.h",
+            ["Measure the change to the right and downward at each pixel of a window.", "Add up the squares and the products.", "Compute the score from determinant and trace.", "Compare it with two limits."], code,
+            {"corner": f"The brightness changes in both directions, so xx = {xx} and yy = {yy} are both large and the score {s} is clearly positive. A corner like this can be found again in the next picture, because moving the window in any direction changes what it shows.",
+             "edge": f"The brightness changes in one direction only, so {'yy' if xx else 'xx'} is 0 while {'xx' if xx else 'yy'} is {max(xx, yy)}, and the score {s} is negative. Along the edge the window looks the same everywhere, so an edge is a poor point to follow.",
+             "flat": "Nothing changes inside the window, so all sums and the score are 0. A flat area has no detail that could be found again."}[kind] + " Whole numbers are enough here: the usual factor 0.04 becomes 4 after multiplying by 100.", "", f"xx {xx}, yy {yy}, xy {xy}, score {s}: {kind}\n")
+
+
+def cv_hough(R):
+    n = R.randint(8, 10)
+    kind, k = R.choice(["row", "column", "down", "up"]), R.randint(1, n - 2)
+    if kind in ("down",):
+        k = R.randint(-2, 2)
+    if kind == "up":
+        k = R.randint(n - 3, n + 1)
+    line = [(r, c) for r in range(n) for c in range(n) if (kind == "row" and r == k) or (kind == "column" and c == k) or (kind == "down" and c - r == k) or (kind == "up" and c + r == k)]
+    pts = R.sample(line, min(len(line), R.randint(4, 6)))
+    pts = sorted(set(pts + [(R.randrange(n), R.randrange(n)) for _ in range(3)]))
+    votes = {}
+    for r, c in pts:
+        for a, d in enumerate((r, c, c - r + n, c + r)):
+            votes[(a, d)] = votes.get((a, d), 0) + 1
+    best = max(votes.values())
+    if list(votes.values()).count(best) > 1:
+        return None
+    a, d = max(votes, key=votes.get)
+    names = ["row = ", "column = ", "column - row = ", "column + row = "]
+    code = _put(r'''#define SIZE @n@
+
+int main(void) {
+    const int point[][2] = {@p@};       /* row, column */
+    static const char *name[4] = {"row", "column", "column - row", "column + row"};
+    int votes[4][2 * SIZE] = {{0}}, kind = 0, place = 0;
+    for (int i = 0; i < (int)(sizeof point / sizeof point[0]); i++) {
+        int r = point[i][0], c = point[i][1];
+        const int at[4] = {r, c, c - r + SIZE, c + r};      /* the line of each direction through the point */
+        for (int k = 0; k < 4; k++) {
+            if (++votes[k][at[k]] > votes[kind][place]) {
+                kind = k;
+                place = at[k];
+            }
+        }
+    }
+    printf("%s = %d with %d votes\n", name[kind], kind == 2 ? place - SIZE : place, votes[kind][place]);
+    return 0;
+}
+''', n=n, p=", ".join("{" + _js(p) + "}" for p in pts))
+    val = d - n if a == 2 else d
+    return ([f"Find the line with the most points among {', '.join(map(str, pts))} (row, column) with a small Hough transform for four directions.", f"Detect the strongest line through the edge points {', '.join(map(str, pts))}.", "Write a small Hough transform for lines in C."], "stdio.h",
+            ["Name each line by its direction and position.", "Let every point vote for the lines through it.", "Take the line with the most votes."], code,
+            f"Every point lies on one line of each direction and votes for all four. Points on a common line vote for the same entry, so it collects the most votes: {names[a]}{val} gets {best} of {len(pts)} points. The others are spread out and hardly matter, which makes the method robust against noise and gaps. The full version uses many more angles, with one table row per angle.", "", f"{names[a]}{val} with {best} votes\n")
+
+
+def vh_motion_pin(R):
+    ev, t = [], 0
+    for _ in range(R.randint(4, 6)):
+        t += R.choice([2, 5, 12, 30, 45])
+        ev.append(t)
+    hold = R.choice([10, 20, 25])
+    on, off, out = 0, -1, ""
+    for e in ev:
+        if off >= 0 and e >= off:
+            out += f"{off} s: light off\n"
+            off = -1
+        out += f"{e} s: motion, " + ("light on\n" if off < 0 else "time extended\n")
+        on += off < 0
+        off = e + hold
+    out += f"{off} s: light off\n"
+    code = _put(r'''#define HOLD @hold@                                     /* seconds of light after the last motion */
+
+static volatile int motion;                         /* set by the simulated sensor interrupt */
+
+void motion_interrupt(void) {
+    motion = 1;                                     /* keep it short, main does the work */
+}
+
+int main(void) {
+    const int event[] = {@ev@};               /* when the sensor pin rises */
+    const int events = sizeof event / sizeof event[0];
+    int next = 0, off_at = -1;
+    for (int now = 0; now <= event[events - 1] + HOLD; now++) {
+        if (next < events && now == event[next]) {
+            motion_interrupt();
+            next++;
+        }
+        if (off_at >= 0 && now >= off_at) {
+            printf("%d s: light off\n", now);
+            off_at = -1;
+        }
+        if (motion) {
+            motion = 0;
+            printf("%d s: motion, %s\n", now, off_at < 0 ? "light on" : "time extended");
+            off_at = now + HOLD;
+        }
+    }
+    return 0;
+}
+''', hold=hold, ev=_js(ev))
+    return ([f"Simulate a motion sensor with an interrupt that keeps a light on for {hold} s. Motion at {_js(ev)} s.", f"Switch a light with a simulated motion sensor: events at {_and(ev)} s, {hold} s hold time.", "Write a motion sensor light with an interrupt in C."], "stdio.h",
+            ["Set a flag in the interrupt.", "Switch the light on when the main loop sees the flag.", "Restart the time with every new motion.", "Switch off when the time is over."], code,
+            f"The interrupt only sets a flag, so it returns at once and cannot disturb other work. Every motion moves the end of the light to {hold} s later, so it stays on as long as something keeps moving. Here it is switched on {on} time{'s' if on > 1 else ''} for {len(ev)} events. The flag is volatile because it changes outside of the normal program flow.", "", out)
+
+
+def vh_servo(R):
+    W, gain = R.choice([64, 80, 100, 160]), R.choice([4, 5, 8])
+    x, pan, dead = R.randint(4, W - 5), 90, R.choice([2, 3, 4])
+    x0, out, ok = x, "", False
+    for i in range(1, 13):
+        e = x - W // 2
+        if abs(e) <= dead:
+            out += f"step {i}: target at {x}, centered\n"
+            ok = True
+            break
+        s = _tdiv(e, gain)
+        if s == 0:
+            s = 1 if e > 0 else -1
+        pan = _clamp2(pan + s, 0, 180)
+        out += f"step {i}: target at {x}, turn {s:+d} to {pan} degrees\n"
+        x -= 2 * s
+    if not ok or i < 2:
+        return None
+    code = _put(r'''#define WIDTH @W@
+#define DEAD_ZONE @dead@
+
+int main(void) {
+    int target = @x@, pan = 90;                      /* column of a colored ball, servo angle */
+    for (int step = 1; step <= 12; step++) {
+        int error = target - WIDTH / 2;
+        if (abs(error) <= DEAD_ZONE) {
+            printf("step %d: target at %d, centered\n", step, target);
+            break;
+        }
+        int turn = error / @gain@;
+        if (turn == 0) {
+            turn = error > 0 ? 1 : -1;
+        }
+        pan += turn;
+        pan = pan < 0 ? 0 : pan > 180 ? 180 : pan;  /* the servo cannot go further */
+        printf("step %d: target at %d, turn %+d to %d degrees\n", step, target, turn, pan);
+        target -= 2 * turn;                         /* simulation: 1 degree moves the picture by 2 pixels */
+    }
+    return 0;
+}
+''', W=W, dead=dead, x=x0, gain=gain)
+    return ([f"Simulate a camera on a pan servo that centers a ball at column {x0} of a {W} pixel wide image. Turn by error / {gain}, dead zone {dead}.", f"Turn a simulated servo until the ball at column {x0} is in the middle of {W} columns.", "Control a pan servo from an image position in C."], "stdio.h stdlib.h",
+            ["Measure how far the target is from the middle.", f"Stop inside the dead zone of {dead} pixels.", f"Turn by the error divided by {gain}, at least one degree.", "Keep the angle within the servo's range."], code,
+            f"This is proportional control: a target far from the middle causes a large turn, a near one a small turn, so the camera settles smoothly. The first error is {x0} - {W // 2} = {x0 - W // 2} pixels. Whole-number division would give 0 for small errors, so at least one degree is used. The dead zone prevents the servo from trembling around the middle.", "", out)
+
+
+def _clamp2(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def vh_line(R):
+    n = 8
+    pos = R.randint(1, 5)
+    rows, cur = [], pos
+    for _ in range(R.randint(4, 6)):
+        rows.append("".join("#" if cur <= c < cur + 2 else "." for c in range(n)))
+        cur = max(0, min(n - 2, cur + R.choice([-2, -1, 0, 1, 2])))
+    if R.random() < 0.3:
+        rows[R.randrange(1, len(rows))] = "." * n
+    base, k, out, last = R.choice([50, 60]), R.choice([6, 8, 10]), "", 0
+    for r in rows:
+        p = [i for i, ch in enumerate(r) if ch == "#"]
+        e = 2 * sum(p) - 7 * len(p)
+        e = _tdiv(e, len(p)) if p else (0 if last == 0 else 7 if last > 0 else -7)
+        last = e
+        a, b = _clamp2(base + k * e, 0, 100), _clamp2(base - k * e, 0, 100)
+        out += f"{r} error {e:+d}: left {a}%, right {b}%\n" if p else f"{r} lost, search {'right' if e > 0 else 'left' if e < 0 else 'ahead'}: left {a}%, right {b}%\n"
+    code = _put(r'''#define SENSORS 8
+
+int limit(int percent) {
+    return percent < 0 ? 0 : percent > 100 ? 100 : percent;
+}
+
+int main(void) {
+    static const char *floor_view[] = {             /* what the eight light sensors see, step by step */
+@rows@
+    };
+    int last = 0;
+    for (int step = 0; step < (int)(sizeof floor_view / sizeof floor_view[0]); step++) {
+        int sum = 0, count = 0;
+        for (int i = 0; i < SENSORS; i++) {
+            if (floor_view[step][i] == '#') {
+                sum += 2 * i - (SENSORS - 1);       /* -7 at the left end, +7 at the right end */
+                count++;
+            }
+        }
+        int error = count > 0 ? sum / count : last > 0 ? 7 : last < 0 ? -7 : 0;
+        int left = limit(@base@ + @k@ * error), right = limit(@base@ - @k@ * error);
+        if (count > 0) {
+            printf("%s error %+d: left %d%%, right %d%%\n", floor_view[step], error, left, right);
+        } else {
+            printf("%s lost, search %s: left %d%%, right %d%%\n", floor_view[step], error > 0 ? "right" : error < 0 ? "left" : "ahead", left, right);
+        }
+        last = error;
+    }
+    return 0;
+}
+''', rows=_vgrid(rows, 8), base=base, k=k)
+    return ([f"Simulate a line-following robot with eight floor sensors. Readings: {' '.join(rows)}. Base speed {base}%, factor {k}.", f"Compute the motor speeds of a line follower for the sensor rows {' '.join(rows)}.", "Write a line-following robot simulation in C."], "stdio.h",
+            ["Average the positions of the sensors that see the line.", "Use the distance from the middle as the error.", "Speed up one wheel and slow down the other.", "If the line is lost, turn toward the side where it was last."], code,
+            f"The sensors count from -7 at the left to +7 at the right, so the middle is 0. If the line lies to the right, the left wheel turns faster and the robot steers right. Both speeds start at {base}% and differ by {k}% per error unit on each side, always kept between 0 and 100%. Remembering the last side helps to find the line again after a sharp bend.", "", out)
+
+
+def vh_conveyor(R):
+    lim, s, x = R.choice([40, 50, 60]), "", []
+    for _ in range(R.randint(2, 4)):
+        x += [R.randint(80, 99) for _ in range(R.randint(2, 4))] + [R.randint(5, 30) for _ in range(R.choice([1, 3, 3, 4, 5, 6]))]
+    x += [R.randint(80, 99) for _ in range(2)]
+    mn, n, out, items = 2, 0, "", 0
+    for i, v in enumerate(x):
+        if v < lim:
+            n += 1
+        else:
+            if n >= mn:
+                items += 1
+                out += f"item {items}: {n} samples, {'long' if n >= 5 else 'short'}\n"
+            elif n:
+                out += f"ignored a flicker of {n} sample\n"
+            n = 0
+    out += f"{items} items\n"
+    code = _put(r'''#define DARK @lim@                                     /* below this the light beam is blocked */
+#define SHORTEST 2                                  /* fewer samples are only a flicker */
+
+int main(void) {
+    const int light[] = {@x@};
+    int blocked = 0, items = 0;
+    for (int i = 0; i < (int)(sizeof light / sizeof light[0]); i++) {
+        if (light[i] < DARK) {
+            blocked++;
+            continue;
+        }
+        if (blocked >= SHORTEST) {
+            printf("item %d: %d samples, %s\n", ++items, blocked, blocked >= 5 ? "long" : "short");
+        } else if (blocked > 0) {
+            printf("ignored a flicker of %d sample\n", blocked);
+        }
+        blocked = 0;
+    }
+    printf("%d items\n", items);
+    return 0;
+}
+''', lim=lim, x=_js(x))
+    return ([f"Count the items on a conveyor belt from the light sensor values {_js(x)}. The beam is blocked below {lim}.", f"Measure how long each item blocks a light beam in {_js(x)} and sort them into short and long.", "Count items on a conveyor belt with a light sensor in C."], "stdio.h",
+            [f"Treat values below {lim} as blocked.", "Count how many samples in a row are blocked.", "Report an item when the beam is free again.", "Ignore blocks of a single sample."], code,
+            f"An item is counted when it has passed, so each one counts once, however long it is. The belt moves at a constant speed, so the number of blocked samples tells the length. The values end with a free beam, and {items} items were seen. A single dark sample is treated as dust or noise. If items touch each other, the beam stays blocked and they look like one long item.", "", out)
+
+
+def vh_grid(R):
+    h, w = 3, R.randint(4, 6)
+    d = [[R.choice([R.randint(5, 25), R.randint(40, 200), R.randint(60, 200)]) for _ in range(w)] for _ in range(h)]
+    lim = R.choice([30, 40, 50])
+    col = [min(r[c] for r in d) for c in range(w)]
+    third = [min(col[i * w // 3:(i + 1) * w // 3]) for i in range(3)]
+    act = "forward" if third[1] > lim else ("turn left" if third[0] > lim and third[0] >= third[2] else "turn right" if third[2] > lim else "stop")
+    code = _put(r'''#define H @h@
+#define W @w@
+#define SAFE @lim@                                     /* centimeters */
+
+int main(void) {
+    const int depth[H][W] = {                       /* simulated distance sensor, in cm */
+@rows@
+    };
+    int near[3];
+    for (int part = 0; part < 3; part++) {          /* left, middle, right */
+        near[part] = INT_MAX;
+        for (int c = part * W / 3; c < (part + 1) * W / 3; c++) {
+            for (int r = 0; r < H; r++) {
+                near[part] = depth[r][c] < near[part] ? depth[r][c] : near[part];
+            }
+        }
+    }
+    printf("nearest: left %d, middle %d, right %d\n", near[0], near[1], near[2]);
+    if (near[1] > SAFE) {
+        puts("forward");
+    } else if (near[0] > SAFE && near[0] >= near[2]) {
+        puts("turn left");
+    } else {
+        puts(near[2] > SAFE ? "turn right" : "stop");
+    }
+    return 0;
+}
+''', h=h, w=w, lim=lim, rows=_grid(d))
+    return ([f"Decide how a small robot should move from the distance image {_vt(d)} (cm) with a safe distance of {lim} cm.", f"Avoid obstacles with the simulated depth sensor values {_vt(d)} and a limit of {lim} cm.", "Write obstacle avoidance with a small depth image in C."], "stdio.h limits.h",
+            ["Split the image into left, middle and right.", "Find the nearest distance in each part.", "Drive forward if the middle is free.", "Otherwise turn to the freer side, or stop."], code,
+            f"Only the nearest point of each part matters, because that is what the robot would hit. " + {"forward": f"The middle is free for {third[1]} cm, more than {lim}, so the robot drives on.", "turn left": f"The middle is blocked at {third[1]} cm. The left side is free for {third[0]} cm, at least as far as the right, so the robot turns left.", "turn right": f"The middle is blocked at {third[1]} cm and the right side is free for {third[2]} cm, so the robot turns right.", "stop": f"All three parts have something within {lim} cm, so stopping is the only safe choice."}[act] + " The decision is made again for every new image, so the path adapts while the robot moves.", "", f"nearest: left {third[0]}, middle {third[1]}, right {third[2]}\n{act}\n")
+
+
+VISION_KINDS = [(cv_match, 6), (cv_integral, 5), (cv_overlap, 5), (cv_suppress, 5), (cv_motion, 6), (cv_background, 4), (cv_block, 4), (cv_stereo, 5), (cv_shape, 5), (cv_corner, 3), (cv_hough, 4), (vh_motion_pin, 4), (vh_servo, 5), (vh_line, 5), (vh_conveyor, 5), (vh_grid, 4)]
+
+VISION_QA = [   # (wordings, the last one kept for the test; answer; entries for ask_wordings())
+    (["What is computer vision?", "What is the difference between image processing and computer vision?", "What can computer vision be used for?"],
+     "Image processing turns one image into another, for example by removing noise. Computer vision draws conclusions from images: where an object is, how far away it is or how it moves. Typical uses are sorting parts, reading codes, guiding robots and measuring sizes. Most vision programs start with a few image processing steps.",
+     "@N computer vision // object detection @D image processing ~ computer vision // object detection ~ image classification @V start with computer vision in C"),
+    (["What is template matching?", "How do I find a small picture inside a larger one?", "When does template matching fail?"],
+     "Template matching slides a small picture over a larger one and compares the pixels at every position. The place with the smallest difference is the best match. It is simple and works well when size, angle and light stay the same. If the object is turned, scaled or lit differently, compare features such as corners instead.",
+     "@N template matching @V write template matching in C // find a pattern in an image"),
+    (["What is intersection over union?", "How do I measure how well two boxes overlap?", "What does an overlap of 0.5 mean?"],
+     "Intersection over union divides the area that two boxes share by the area they cover together. It is 0 for separate boxes and 1 for identical ones. A detection is often counted as correct from about 0.5. For two boxes of equal size, 0.5 means that they share two thirds of each box.",
+     "@N intersection over union // IoU @V compute the overlap of two boxes in C"),
+    (["What is non-maximum suppression?", "Why does a detector find the same object several times?", "How do I remove duplicate detections?"],
+     "A detector tests many places, so one object gives several overlapping boxes. Non-maximum suppression keeps the box with the highest score and removes all boxes that overlap it too much, then continues with the next best. The overlap limit decides: a low one can delete neighbors, a high one leaves duplicates.",
+     "@N non-maximum suppression @V write non-maximum suppression in C // remove duplicate boxes"),
+    (["How does motion detection work?", "How do I detect movement between two frames?", "What is frame differencing?"],
+     "Subtract the previous frame from the current one and look for pixels whose difference is above a limit. Small differences are only sensor noise. If enough pixels changed, something moved, and a box around them shows where. For a fixed camera, compare with a slowly learned background, so that objects standing still are also noticed.",
+     "@N frame differencing // motion detection @D frame differencing ~ background subtraction @V detect motion between two frames in C"),
+    (["What is background subtraction?", "How does a program learn the background?", "Why does the background need updating?"],
+     "Background subtraction compares each frame with a picture of the empty scene. A running average learns this picture: each pixel moves a small step toward its new value. That way slow changes such as daylight are followed, while a sudden change is reported as an object. Pixels that belong to an object should not be learned.",
+     "@N background subtraction @V write background subtraction in C"),
+    (["What is optical flow?", "How does block matching find motion?", "How can a program tell where a pixel moved?"],
+     "Optical flow describes how the parts of an image move from one frame to the next. Block matching is the simplest way: take a small block, compare it with nearby positions in the next frame and keep the shift with the smallest difference. Blocks with texture work well, while flat areas could have moved anywhere.",
+     "@N optical flow // block matching @V estimate motion between frames in C"),
+    (["How do two cameras measure distance?", "What is stereo disparity?", "Why is far distance less exact with two cameras?"],
+     "Two cameras side by side see the same point at different columns. This shift, the disparity, is large for near objects and small for far ones: distance = focal length * camera distance / shift. Far away, one pixel of shift covers a long stretch, so the result gets rough. A larger space between the cameras helps.",
+     "@N stereo vision // disparity @D stereo vision ~ a depth sensor @V compute depth from two images in C"),
+    (["What makes a good feature point?", "What is a Harris corner?", "Why are corners better than edges for tracking objects?"],
+     "A good feature point can be found again in another image. In a flat area every place looks the same, and along an edge a shift goes unnoticed. At a corner the brightness changes in two directions, so any shift is visible. The Harris score measures this from the sums of squared changes in a small window.",
+     "@N a feature point // the Harris corner score @D a corner ~ an edge @V find corners in an image in C"),
+    (["What is a Hough transform?", "How can a program find straight lines?", "Why do points vote in a Hough transform?"],
+     "In a Hough transform every edge point votes for all lines that pass through it. Lines are named by angle and distance, and a table counts the votes. Points on the same line vote for the same entry, so real lines stand out even if they have gaps. Circles can be found the same way with center and radius.",
+     "@N a Hough transform @V find lines in an image in C"),
+    (["What is an integral image?", "How do I add up a box of pixels quickly?", "What is a summed-area table?"],
+     "An integral image, also called a summed-area table, stores for each position the sum of all pixels above and to the left. After one pass over the image, the sum of any box needs only four table entries: bottom right minus top right minus bottom left plus top left. The size of the box does not matter.",
+     "@N an integral image // a summed-area table @V compute an integral image in C"),
+    (["How does a line-following robot work?", "How do floor sensors steer a robot?", "What should a robot do when it loses the line?"],
+     "A row of light sensors looks at the floor and sees which ones are above the dark line. The average position minus the middle is the error. One wheel gets faster and the other slower in proportion to it, so the robot turns toward the line. If no sensor sees the line, turn to the side where it was last seen.",
+     "@N a line-following robot @V write a line-following robot in C // steer a robot with light sensors"),
+    (["How does a camera follow an object with a servo?", "What is a dead zone in control?", "How do I keep an object in the middle of the picture?"],
+     "Find the column of the object, for example the center of a colored ball, and subtract the middle of the image. Turn the servo by a part of this error and repeat with the next frame. Far errors give large turns and near ones small turns. A dead zone around the middle stops the servo from trembling.",
+     "@N a dead zone // a pan servo @V control a servo from a camera image"),
+    (["How are items on a conveyor counted?", "How does a light barrier measure length?", "What if two items touch on a conveyor?"],
+     "A light beam crosses the belt, and an item blocks it while passing. Count when the beam becomes free again, so each item counts once. With a known belt speed, the time of the block gives the length. Very short blocks are noise and are ignored. Items that touch look like one long item, which a length limit can reveal.",
+     "@N a light barrier @V count items on a conveyor belt in C"),
+]
+
+
+def make_vision(seed, tests, taken):
+    """Computer vision and simulated vision hardware: (documents, test items, checks to run)."""
+    return make_area(seed, 451, "vision", VISION_KINDS, VISION_QA, 2800, 110, 16, tests, taken)
+
+
+# ----------------------------------------------------------------------------- natural language processing
+# Written for this dataset: every sentence, word list and score below was made up here; nothing was taken from a corpus.
+_NLP_WHO = ["the cat", "a small dog", "the gardener", "my neighbor", "the old robot", "a tall child", "the baker", "the farmer", "a gray bird", "the painter"]
+_NLP_DO = ["finds", "carries", "washes", "paints", "likes", "moves", "fixes", "wants", "sees", "brings"]
+_NLP_WHAT = ["a red ball", "the green cup", "a wooden box", "the garden chair", "a warm coat", "the blue lamp", "some fresh bread", "a paper boat", "the long rope", "a shiny key"]
+_NLP_WHERE = ["in the garden", "near the river", "at the market", "in the kitchen", "under the table", "on the hill", "before lunch", "every morning", "after the rain", "with great care"]
+_NLP_STOP = ["a", "the", "in", "on", "at", "of", "and", "is", "my", "some", "to", "with"]
+
+
+def _sent(R, n=3):
+    return " ".join(R.choice(p) for p in (_NLP_WHO, _NLP_DO, _NLP_WHAT, _NLP_WHERE)[:n])
+
+
+def _cq(xs):
+    return ", ".join(f'"{x}"' for x in xs)
+
+
+def _cqrows(xs, pad=8):
+    return ",\n".join(" " * pad + f'"{x}"' for x in xs)
+
+
+def nl_freq(R):
+    t = " and ".join(_sent(R, R.choice([3, 4])) for _ in range(R.randint(2, 3)))
+    w = t.split()
+    words = list(dict.fromkeys(w))
+    k = R.randint(3, 5)
+    ranked = sorted(words, key=lambda x: (-w.count(x), x))[:k]
+    code = _put(r'''typedef struct {
+    char word[24];
+    int count;
+} Entry;
+
+int by_count(const void *a, const void *b) {
+    const Entry *x = a, *y = b;
+    return x->count != y->count ? y->count - x->count : strcmp(x->word, y->word);
+}
+
+int main(void) {
+    char text[] = "@t@";
+    Entry list[64];
+    int n = 0;
+    for (char *w = strtok(text, " "); w != NULL; w = strtok(NULL, " ")) {
+        int i = 0;
+        while (i < n && strcmp(list[i].word, w) != 0) {
+            i++;
+        }
+        if (i == n) {
+            snprintf(list[n].word, sizeof list[n].word, "%s", w);
+            list[n++].count = 0;
+        }
+        list[i].count++;
+    }
+    qsort(list, n, sizeof list[0], by_count);
+    for (int i = 0; i < n && i < @k@; i++) {
+        printf("%s %d\n", list[i].word, list[i].count);
+    }
+    return 0;
+}
+''', t=t, k=k)
+    return ([f'Print the {k} most frequent words of "{t}" with their counts.', f'Rank the words of "{t}" by how often they occur and show the top {k}.', "Rank words by frequency in C."], "stdio.h stdlib.h string.h",
+            ["Split the text at spaces.", "Look each word up in a list and count it.", "Sort by count, then by the alphabet.", f"Print the first {k}."], code,
+            f'The text has {len(w)} words, but only {len(words)} different ones. "{ranked[0]}" comes first with {w.count(ranked[0])}. Words with the same count are sorted by the alphabet, so the result is always the same. In most texts a few short words make up a large part, which is why they are often removed before comparing topics.', "", "".join(f"{x} {w.count(x)}\n" for x in ranked))
+
+
+def nl_clean(R):
+    s = _sent(R, 4)
+    words = s.split()
+    raw = " ".join(x.capitalize() if R.random() < 0.3 else x for x in words)
+    raw = raw[0].upper() + raw[1:] + R.choice([".", "!", "?"])
+    if R.random() < 0.5:
+        raw = raw.replace(" ", ", ", 1)
+    keep = [x for x in words if x not in _NLP_STOP]
+    code = _put(r'''int is_stop_word(const char *w) {                   /* common words that say little about the topic */
+    static const char *stop[] = {@stop@};
+    for (int i = 0; i < (int)(sizeof stop / sizeof stop[0]); i++) {
+        if (strcmp(stop[i], w) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int main(void) {
+    const char *text = "@t@";
+    char word[32];
+    int n = 0, kept = 0;
+    for (const char *p = text; ; p++) {
+        if (isalpha((unsigned char)*p) && n < (int)sizeof word - 1) {
+            word[n++] = (char)tolower((unsigned char)*p);
+        } else if (n > 0) {                         /* a word has just ended */
+            word[n] = '\0';
+            n = 0;
+            if (!is_stop_word(word)) {
+                printf(kept++ ? " %s" : "%s", word);
+            }
+        }
+        if (*p == '\0') {
+            break;
+        }
+    }
+    printf("\n%d words kept\n", kept);
+    return 0;
+}
+''', stop=_cq(_NLP_STOP), t=raw)
+    return ([f'Prepare the text "{raw}" for analysis: lowercase, no punctuation, no stop words.', f'Tokenize "{raw}" and drop common words such as "the" and "a".', "Tokenize a text and remove stop words in C."], "stdio.h ctype.h string.h",
+            ["Collect letters in lowercase.", "End the word at any other character.", "Skip it if it is in the stop word list.", "Print and count the rest."], code,
+            f'Lowercase makes "{raw.split()[0].strip(",")}" and "{words[0]}" the same word, and punctuation would otherwise stick to its neighbor. {len(words) - len(keep)} of {len(words)} words are on the stop list, and the {len(keep)} others carry the meaning. The list is a choice: for finding topics it helps, but a word like "not" must stay if the mood of a text matters.', "", _js(keep, " ") + f"\n{len(keep)} words kept\n")
+
+
+def nl_ngram(R):
+    n = R.choice([2, 2, 3])
+    if R.random() < 0.5:
+        t = R.choice(["banana", "papaya", "tomato", "barbara tree", "cocoa bean", "sunset sun", "kayak lake", "pepper pot", "window winner", "rainy train"])
+        g = [t[i:i + n] for i in range(len(t) - n + 1)]
+        u = list(dict.fromkeys(g))
+        code = _put(r'''#define N @n@
+
+int main(void) {
+    const char *text = "@t@";
+    int last = (int)strlen(text) - N;
+    for (int i = 0; i <= last; i++) {
+        int before = 0, count = 0;
+        for (int j = 0; j <= last; j++) {
+            if (strncmp(text + i, text + j, N) == 0) {
+                before += j < i;
+                count++;
+            }
+        }
+        if (before == 0) {                          /* print each group once, at its first place */
+            printf("[%.*s] %d\n", N, text + i, count);
+        }
+    }
+    return 0;
+}
+''', n=n, t=t)
+        most = max(map(g.count, u))
+        top = [x for x in u if g.count(x) == most]
+        both = "Each of them occurs once." if most == 1 else f'The most common is "{top[0]}" with {most}.' if len(top) == 1 else f"The most common ones, each found {most} times, are {_and([chr(34) + x + chr(34) for x in top])}."
+        return ([f'Count the character {n}-grams of "{t}".', f'List all groups of {n} neighboring characters in "{t}" with their counts.', "Count character n-grams in C."], "stdio.h string.h",
+                [f"Slide a window of {n} characters over the text.", "Count how often the same group occurs.", "Print each group at its first place."], code,
+                f'A text of {len(t)} characters has {len(t)} - {n} + 1 = {len(g)} windows, and {len(u)} of them are different. {both} Such counts tell languages apart and find similar words even with typing errors, because one wrong letter only changes a few groups.', "", "".join(f"[{x}] {g.count(x)}\n" for x in u))
+    t = " and ".join(_sent(R) for _ in range(2))
+    w = t.split()
+    if n == 3 and len(w) < 6:
+        return None
+    g = [" ".join(w[i:i + n]) for i in range(len(w) - n + 1)]
+    code = _put(r'''#define N @n@
+
+int main(void) {
+    char text[] = "@t@";
+    char *word[64];
+    int words = 0;
+    for (char *w = strtok(text, " "); w != NULL && words < 64; w = strtok(NULL, " ")) {
+        word[words++] = w;
+    }
+    for (int i = 0; i + N <= words; i++) {
+        for (int j = 0; j < N; j++) {
+            printf(j ? " %s" : "%s", word[i + j]);
+        }
+        printf("\n");
+    }
+    return 0;
+}
+''', n=n, t=t)
+    return ([f'Print all word {n}-grams of "{t}".', f'List every group of {n} neighboring words in "{t}".', "Print word n-grams in C."], "stdio.h string.h",
+            ["Split the text into words.", f"Start a group at every word that has {n - 1} more after it.", f"Print {n} words from there."], code,
+            f"The {len(w)} words give {len(w)} - {n} + 1 = {len(g)} groups. Single words lose their order, while groups keep a piece of it, so they tell which words follow each other. Longer groups carry more meaning, but each one occurs less often, so more text is needed to learn from them.", "", "\n".join(g) + "\n")
+
+
+def nl_next(R):
+    a = R.sample(_NLP_WHAT, 2)
+    subj = R.sample(_NLP_WHO, 2)
+    v = R.choice(_NLP_DO)
+    t = f"{subj[0]} {v} {a[0]} and {subj[1]} {v} {a[0]} and {subj[0]} {v} {a[1]}"
+    w = t.split()
+    start = R.choice([x for x in dict.fromkeys(w[:-1]) if w.count(x) > 1])
+    k = R.randint(3, 5)
+    cur, out = start, [start]
+    for _ in range(k):
+        f = [w[i + 1] for i in range(len(w) - 1) if w[i] == cur]
+        if not f:
+            break
+        cur = max(dict.fromkeys(f), key=f.count)
+        out.append(cur)
+    foll = [w[i + 1] for i in range(len(w) - 1) if w[i] == start]
+    best = out[1]
+    code = _put(r'''int main(void) {
+    char text[] = "@t@";
+    char *word[64];
+    int n = 0;
+    for (char *w = strtok(text, " "); w != NULL && n < 64; w = strtok(NULL, " ")) {
+        word[n++] = w;
+    }
+    const char *now = "@s@";
+    printf("%s", now);
+    for (int step = 0; step < @k@; step++) {
+        const char *best = NULL;
+        int most = 0;
+        for (int i = 0; i + 1 < n; i++) {
+            if (strcmp(word[i], now) != 0) {
+                continue;
+            }
+            int count = 0;                          /* how often this word follows */
+            for (int j = 0; j + 1 < n; j++) {
+                count += strcmp(word[j], now) == 0 && strcmp(word[j + 1], word[i + 1]) == 0;
+            }
+            if (count > most) {
+                most = count;
+                best = word[i + 1];
+            }
+        }
+        if (best == NULL) {                         /* the word was only seen at the end */
+            break;
+        }
+        printf(" %s", best);
+        now = best;
+    }
+    printf("\n");
+    return 0;
+}
+''', t=t, s=start, k=k)
+    return ([f'Learn which word follows which in "{t}" and continue "{start}" with the {k} most likely words.', f'Build a next-word predictor from "{t}" and start it with "{start}".', "Write a bigram language model in C."], "stdio.h string.h",
+            ["Split the text into words.", "For the current word, count what follows it.", "Take the most frequent follower.", "Continue from there."], code,
+            f'In the text "{start}" is followed by another word {len(foll)} times, and {foll.count(best)} of these times it is "{best}", so that word is chosen. On a tie the word seen first wins. This is a language model in its smallest form: it looks only one word back, so it soon repeats itself. Larger models look much further back.', "", " ".join(out) + "\n")
+
+
+def nl_tfidf(R):
+    nouns = R.sample(["ball", "cup", "box", "chair", "lamp", "bread", "boat", "rope", "key", "river"], 5)
+    d = [" ".join(R.choice(nouns[:4 if i else 3]) for _ in range(R.randint(3, 6))) for i in range(3)]
+    q = nouns[0]
+    ds = [x.split() for x in d]
+    df = sum(q in x for x in ds)
+    if df in (0, 3):
+        return None
+    idf = math.log(3 / df)
+    sc = [x.count(q) / len(x) * idf for x in ds]
+    if any(abs(v * 1e4 % 1 - 0.5) < 1e-6 for v in sc):
+        return None
+    best = max(range(3), key=lambda i: sc[i])
+    if sorted(sc)[-1] - sorted(sc)[-2] < 1e-9:
+        return None
+    code = _put(r'''#define DOCS 3
+
+int count(const char *text, const char *word, int *total) {
+    char copy[128];
+    int found = 0;
+    *total = 0;
+    snprintf(copy, sizeof copy, "%s", text);
+    for (char *w = strtok(copy, " "); w != NULL; w = strtok(NULL, " ")) {
+        found += strcmp(w, word) == 0;
+        (*total)++;
+    }
+    return found;
+}
+
+int main(void) {
+    static const char *doc[DOCS] = {
+@d@
+    };
+    const char *word = "@q@";
+    int found[DOCS], total[DOCS], with = 0;
+    for (int i = 0; i < DOCS; i++) {
+        found[i] = count(doc[i], word, &total[i]);
+        with += found[i] > 0;
+    }
+    double rare = with > 0 ? log((double)DOCS / with) : 0;      /* rare words get more weight */
+    for (int i = 0; i < DOCS; i++) {
+        printf("document %d: %d of %d words, weight %.4f\n", i, found[i], total[i], (double)found[i] / total[i] * rare);
+    }
+    return 0;
+}
+''', d=_cqrows(d), q=q)
+    return ([f'Compute the TF-IDF weight of "{q}" in the documents {_cq(d)}.', f'Which of the documents {_cq(d)} is most about "{q}"? Use TF-IDF.', "Compute TF-IDF in C."], "stdio.h string.h math.h",
+            ["Count the word and all words of each document.", "Count the documents that contain it.", "Compute the logarithm of all documents divided by that number.", "Multiply it by the share of the word in each document."], code,
+            f'The weight is high if a word is frequent in one document but rare in the collection. "{q}" occurs in {df} of 3 documents, so the second factor is log(3 / {df}) = {idf:.4f}. Document {best} gets the highest weight, because {ds[best].count(q)} of its {len(ds[best])} words match. A word that is in every document would get log(1) = 0, so words like "the" drop out by themselves.', "", "".join(f"document {i}: {x.count(q)} of {len(x)} words, weight {s:.4f}\n" for i, (x, s) in enumerate(zip(ds, sc))))
+
+
+def nl_cosine(R):
+    a, b = _sent(R, R.choice([3, 4])), _sent(R, R.choice([3, 4]))
+    if R.random() < 0.6:
+        b = " ".join(a.split()[:-2] + b.split()[-3:])
+    A, B = a.split(), b.split()
+    if a == b:
+        return None
+    v = list(dict.fromkeys(A + B))
+    ca, cb = [A.count(x) for x in v], [B.count(x) for x in v]
+    dot, x2, y2 = sum(p * q for p, q in zip(ca, cb)), sum(p * p for p in ca), sum(q * q for q in cb)
+    s = dot / math.sqrt(x2 * y2)
+    if abs(s * 1e4 % 1 - 0.5) < 1e-6:
+        return None
+    shared = [x for x in v if x in A and x in B]
+    code = _put(r'''#define MAX 64
+
+static char word[MAX][24];
+static int count[2][MAX], n;
+
+void add(const char *text, int which) {
+    char copy[256];
+    snprintf(copy, sizeof copy, "%s", text);
+    for (char *w = strtok(copy, " "); w != NULL; w = strtok(NULL, " ")) {
+        int i = 0;
+        while (i < n && strcmp(word[i], w) != 0) {
+            i++;
+        }
+        if (i == n) {
+            snprintf(word[n++], sizeof word[0], "%s", w);
+        }
+        count[which][i]++;
+    }
+}
+
+int main(void) {
+    add("@a@", 0);
+    add("@b@", 1);
+    double dot = 0, x = 0, y = 0;
+    for (int i = 0; i < n; i++) {
+        dot += count[0][i] * count[1][i];
+        x += count[0][i] * count[0][i];
+        y += count[1][i] * count[1][i];
+    }
+    printf("%d different words, similarity %.4f\n", n, dot / sqrt(x * y));
+    return 0;
+}
+''', a=a, b=b)
+    return ([f'Compute the cosine similarity of "{a}" and "{b}" from their word counts.', f'How similar are the sentences "{a}" and "{b}"?', "Compare two texts with cosine similarity in C."], "stdio.h string.h math.h",
+            ["Collect all words of both texts.", "Count each word per text.", "Multiply matching counts and add up.", "Divide by the lengths of both count vectors."], code,
+            f"Each text becomes a list of {len(v)} counts, one per different word. " + (f"They share {_and([chr(34) + x + chr(34) for x in shared])}, which gives the dot product {dot}. " if shared else "They share no word, so the dot product is 0. ") + f"Dividing by the lengths, the square roots of {x2} and {y2}, gives {s:.4f}, and a long text has no advantage over a short one. The result is 1 for equal proportions of words and 0 without a common word. Word order is ignored.", "", f"{len(v)} different words, similarity {s:.4f}\n")
+
+
+_NLP_MOOD = {"good": 2, "great": 3, "nice": 2, "happy": 3, "calm": 1, "slow": -1, "bad": -2, "broken": -3, "noisy": -2, "sad": -2, "awful": -3, "useful": 2}
+
+
+def nl_mood(R):
+    thing = R.sample(["lamp", "chair", "radio", "soup", "garden", "bus ride", "movie", "blanket", "clock"], 2)
+    w = R.sample(list(_NLP_MOOD), 3)
+    neg = [R.random() < 0.3 for _ in w]
+    p = [("not " if n else R.choice(["", "very ", ""])) + x for x, n in zip(w, neg)]
+    t = f"the {thing[0]} is {p[0]} and {p[1]} but the {thing[1]} was {p[2]}"
+    tot, flip, dbl, det = 0, False, False, []
+    for x in t.split():
+        if x == "not":
+            flip = True
+        elif x == "very":
+            dbl = True
+        elif x in _NLP_MOOD:
+            s = _NLP_MOOD[x] * (2 if dbl else 1) * (-1 if flip else 1)
+            tot += s
+            det.append((x, s))
+            flip = dbl = False
+        else:
+            flip = dbl = False
+    lab = "positive" if tot > 0 else "negative" if tot < 0 else "neutral"
+    code = _put(r'''static const struct {
+    const char *word;
+    int score;
+} list[] = {
+    {"good", 2}, {"great", 3}, {"nice", 2}, {"happy", 3}, {"calm", 1}, {"useful", 2},
+    {"slow", -1}, {"bad", -2}, {"broken", -3}, {"noisy", -2}, {"sad", -2}, {"awful", -3}
+};
+
+int main(void) {
+    char text[] = "@t@";
+    int total = 0, factor = 1;
+    for (char *w = strtok(text, " "); w != NULL; w = strtok(NULL, " ")) {
+        if (strcmp(w, "not") == 0) {
+            factor *= -1;                           /* turns the next word around */
+            continue;
+        }
+        if (strcmp(w, "very") == 0) {
+            factor *= 2;
+            continue;
+        }
+        for (int i = 0; i < (int)(sizeof list / sizeof list[0]); i++) {
+            if (strcmp(w, list[i].word) == 0) {
+                printf("%s %+d\n", w, factor * list[i].score);
+                total += factor * list[i].score;
+            }
+        }
+        factor = 1;
+    }
+    printf("total %+d: %s\n", total, total > 0 ? "positive" : total < 0 ? "negative" : "neutral");
+    return 0;
+}
+''', t=t)
+    return ([f'Score the mood of "{t}" with a small word list, where "not" flips and "very" doubles the next word.', f'Is the review "{t}" positive or negative?', "Write a simple sentiment analysis in C."], "stdio.h string.h",
+            ["Give positive and negative words a score.", 'Let "not" flip and "very" double the next word.', "Add up the scores of all words found.", "Report the sign of the total."], code,
+            f"The scores found are {_and([f'{x} {s:+d}' for x, s in det])}, together {tot:+d}, so the text counts as {lab}. " + ('Without the rule for "not" the total would be different, because a good word after it means the opposite. ' if any(neg) else "") + "Such a list is easy to understand and needs no training, but it misses irony and every word that is not on it. Learned models take the scores from labeled examples instead.", "", "".join(f"{x} {s:+d}\n" for x, s in det) + f"total {tot:+d}: {lab}\n")
+
+
+def nl_stem(R):
+    base = R.sample(["walk", "paint", "jump", "help", "open", "clean", "lift", "plant", "cook", "press", "count", "print"], 3)
+    w = [b + R.choice(["ing", "ed", "s" if not b.endswith("s") else "es", "er", ""]) for b in base] + [R.choice(["boxes", "berries", "stories", "ponies", "glasses", "ring", "bed", "bus"])]
+    R.shuffle(w)
+    rules = [("ies", "y"), ("sses", "ss"), ("xes", "x"), ("ing", ""), ("ed", ""), ("er", ""), ("s", "")]
+    def stem(x):
+        for a, b in rules:
+            if x.endswith(a) and len(x) - len(a) >= 3 and not (a == "s" and x.endswith("ss")):
+                return x[:len(x) - len(a)] + b
+        return x
+    code = _put(r'''static const char *rule[][2] = {                    /* ending, replacement; long endings first */
+    {"ies", "y"}, {"sses", "ss"}, {"xes", "x"}, {"ing", ""}, {"ed", ""}, {"er", ""}, {"s", ""}
+};
+
+void stem(char *w) {
+    int len = (int)strlen(w);
+    for (int i = 0; i < (int)(sizeof rule / sizeof rule[0]); i++) {
+        int cut = len - (int)strlen(rule[i][0]);
+        if (cut < 3 || strcmp(w + cut, rule[i][0]) != 0) {
+            continue;                               /* at least three letters must remain */
+        }
+        if (strcmp(rule[i][0], "s") == 0 && w[len - 2] == 's') {
+            continue;                               /* keep words that end in ss */
+        }
+        strcpy(w + cut, rule[i][1]);
+        return;
+    }
+}
+
+int main(void) {
+    char word[][16] = {@w@};
+    for (int i = 0; i < (int)(sizeof word / sizeof word[0]); i++) {
+        printf("%s -> ", word[i]);
+        stem(word[i]);
+        puts(word[i]);
+    }
+    return 0;
+}
+''', w=_cq(w))
+    ch = next((x for x in w if stem(x) != x), None)
+    if not ch:
+        return None
+    return ([f"Reduce the words {', '.join(w)} to their stems by removing endings.", f"Write a small stemmer and apply it to {', '.join(w)}.", "Write a simple word stemmer in C."], "stdio.h string.h",
+            ["List endings with their replacements, long ones first.", "Try each rule at the end of the word.", "Apply it only if at least three letters remain.", "Stop after the first rule that fits."], code,
+            f'Different forms of a word should count as the same one, so "{ch}" becomes "{stem(ch)}". The limit of three letters protects short words such as "ring" or "bed", which only look as if they had an ending. Rules like these are fast but not perfect: irregular forms such as "went" need a dictionary.', "", "".join(f"{x} -> {stem(x)}\n" for x in w))
+
+
+def nl_bayes(R):
+    ham = [" ".join(R.sample(["meeting", "lunch", "report", "monday", "garden", "team", "notes"], 3)) for _ in range(2)]
+    spam = [" ".join(R.sample(["prize", "free", "winner", "click", "money", "now", "notes"], 3)) for _ in range(2)]
+    q = " ".join(R.sample(["prize", "free", "report", "team", "money", "lunch", "click", "notes"], 2))
+    H, S = " ".join(ham).split(), " ".join(spam).split()
+    V = len(set(H + S))
+    lh = ls = math.log(0.5)
+    for x in q.split():
+        lh += math.log((H.count(x) + 1) / (len(H) + V))
+        ls += math.log((S.count(x) + 1) / (len(S) + V))
+    p = 1 / (1 + math.exp(lh - ls))
+    if abs(p - 0.5) < 1e-9 or abs(p * 1e3 % 1 - 0.5) < 1e-6:
+        return None
+    a, b = q.split()
+    code = _put(r'''static const char *normal = "@h@";
+static const char *spam = "@s@";
+
+int count(const char *text, const char *word, int *total) {
+    char copy[128];
+    int found = 0;
+    *total = 0;
+    snprintf(copy, sizeof copy, "%s", text);
+    for (char *w = strtok(copy, " "); w != NULL; w = strtok(NULL, " ")) {
+        found += strcmp(w, word) == 0;
+        (*total)++;
+    }
+    return found;
+}
+
+int main(void) {
+    static const char *message[] = {@q@};
+    const int different = @v@;                       /* number of different words in both texts */
+    double a = log(0.5), b = log(0.5);              /* both kinds are equally common */
+    for (int i = 0; i < 2; i++) {
+        int total, n = count(normal, message[i], &total);
+        a += log((n + 1.0) / (total + different));  /* + 1: an unseen word must not decide alone */
+        n = count(spam, message[i], &total);
+        b += log((n + 1.0) / (total + different));
+    }
+    double p = 1 / (1 + exp(a - b));
+    printf("spam probability %.3f: %s\n", p, p > 0.5 ? "spam" : "normal");
+    return 0;
+}
+''', h=" ".join(H), s=" ".join(S), q=_cq(q.split()), v=V)
+    return ([f'Classify the message "{q}" as spam or normal with naive Bayes. Normal words: {" ".join(H)}. Spam words: {" ".join(S)}.', f'Train a tiny spam filter on normal ({" ".join(H)}) and spam ({" ".join(S)}) and test it on "{q}".', "Write a naive Bayes spam filter in C."], "stdio.h string.h math.h",
+            ["Count each word of the message in both training texts.", "Add 1 to every count.", "Add up the logarithms of the word probabilities.", "Compare the two sums."], code,
+            f'The word "{a}" occurs {H.count(a)} time{"s" if H.count(a) != 1 else ""} in the normal words and {S.count(a)} in the spam words, and "{b}" {H.count(b)} and {S.count(b)}. Every word shifts the balance a little, and the final probability is {p:.3f}. The method is called naive because it treats the words as independent. Logarithms are added instead of multiplying many small numbers, which could run out of precision.', "", f"spam probability {p:.3f}: {'spam' if p > 0.5 else 'normal'}\n")
+
+
+def nl_pairs(R):
+    t = R.choice(["low lower lowest", "sing singer singing", "sun sunny sunset", "play player playing", "bake baker baking", "rain rainy raincoat", "book books bookshop", "hand handle handy", "farm farmer farming", "test tester testing", "warm warmer warmth", "cool cooler cooling"])
+    k = R.randint(2, 4)
+    seqs = [list(w) for w in t.split()]
+    out = ""
+    for _ in range(k):
+        pairs = [(s[i], s[i + 1]) for s in seqs for i in range(len(s) - 1)]
+        best = max(dict.fromkeys(pairs), key=pairs.count)
+        n = pairs.count(best)
+        if n < 2:
+            return None
+        out += f"join {best[0]} + {best[1]} ({n} times)\n"
+        new = []
+        for s in seqs:
+            i, r = 0, []
+            while i < len(s):
+                if i + 1 < len(s) and (s[i], s[i + 1]) == best:
+                    r.append(s[i] + s[i + 1])
+                    i += 2
+                else:
+                    r.append(s[i])
+                    i += 1
+            new.append(r)
+        seqs = new
+    fin = " / ".join(" ".join(s) for s in seqs)
+    out += fin + "\n"
+    code = _put(r'''#define MAX 64
+#define LEN 16
+
+int main(void) {
+    const char *text = "@t@";
+    char piece[MAX][LEN];
+    int n = 0;
+    for (const char *p = text; *p != '\0' && n < MAX; p++, n++) {
+        snprintf(piece[n], LEN, "%c", *p);          /* start with single characters */
+    }
+    for (int round = 0; round < @k@; round++) {
+        int best = -1, most = 0;
+        for (int i = 0; i + 1 < n; i++) {
+            if (piece[i][0] == ' ' || piece[i + 1][0] == ' ') {
+                continue;                           /* never join across words */
+            }
+            int count = 0;
+            for (int j = 0; j + 1 < n; j++) {
+                count += strcmp(piece[i], piece[j]) == 0 && strcmp(piece[i + 1], piece[j + 1]) == 0;
+            }
+            if (count > most) {
+                most = count;
+                best = i;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        char left[LEN], right[LEN];
+        strcpy(left, piece[best]);
+        strcpy(right, piece[best + 1]);
+        printf("join %s + %s (%d times)\n", left, right, most);
+        int to = 0;
+        for (int i = 0; i < n; i++, to++) {
+            if (i + 1 < n && strcmp(piece[i], left) == 0 && strcmp(piece[i + 1], right) == 0) {
+                char both[2 * LEN];
+                snprintf(both, sizeof both, "%s%s", left, right);
+                memcpy(piece[to], both, LEN);
+                piece[to][LEN - 1] = '\0';
+                i++;
+            } else if (to != i) {
+                memmove(piece[to], piece[i], LEN);
+            }
+        }
+        n = to;
+    }
+    for (int i = 0; i < n; i++) {
+        printf(piece[i][0] == ' ' ? "/" : "%s", piece[i]);
+        printf(i < n - 1 ? " " : "\n");
+    }
+    return 0;
+}
+''', t=t, k=k)
+    return ([f'Learn {k} merges of a byte pair tokenizer from "{t}" and print the pieces.', f'Join the most frequent neighboring pieces of "{t}" {k} times (byte pair encoding).', "Write a small byte pair encoding tokenizer in C."], "stdio.h string.h",
+            ["Start with one piece per character.", "Count all neighboring pairs inside words.", "Join the most frequent pair everywhere.", f"Repeat {k} times."], code,
+            f"Pieces that often stand together become one piece, so common word parts get their own token while rare words can still be spelled from smaller ones. After {k} rounds the text reads {fin}, where / marks the spaces. On a tie the pair that comes first is taken. The list of joins is saved, and new text is cut by applying the same joins in the same order.", "", out)
+
+
+def nl_vocab(R):
+    t = " and ".join(_sent(R) for _ in range(2))
+    q = _sent(R, 3)
+    w = list(dict.fromkeys(t.split()))
+    ids = [w.index(x) + 1 if x in w else 0 for x in q.split()]
+    L = len(ids) + R.randint(1, 3)
+    pad = ids + [-1] * (L - len(ids))
+    code = _put(r'''#define LENGTH @L@                                     /* every sequence gets this length */
+
+int main(void) {
+    char text[] = "@t@";
+    char sentence[] = "@q@";
+    char *vocab[64];
+    int n = 0, used = 0;
+    for (char *w = strtok(text, " "); w != NULL; w = strtok(NULL, " ")) {
+        int i = 0;
+        while (i < n && strcmp(vocab[i], w) != 0) {
+            i++;
+        }
+        if (i == n) {
+            vocab[n++] = w;                         /* a new word gets the next number */
+        }
+    }
+    printf("%d words\n", n);
+    for (char *w = strtok(sentence, " "); w != NULL && used < LENGTH; w = strtok(NULL, " "), used++) {
+        int id = 0;                                 /* 0 stands for an unknown word */
+        for (int i = 0; i < n; i++) {
+            if (strcmp(vocab[i], w) == 0) {
+                id = i + 1;
+            }
+        }
+        printf("%d ", id);
+    }
+    for (; used < LENGTH; used++) {
+        printf("-1 ");                              /* padding */
+    }
+    printf("\n");
+    return 0;
+}
+''', L=L, t=t, q=q)
+    unk = [x for x in q.split() if x not in w]
+    return ([f'Build a vocabulary from "{t}" and turn "{q}" into word numbers, padded to {L}.', f'Encode "{q}" as integers with the vocabulary of "{t}" (0 = unknown, -1 = padding, length {L}).', "Turn words into numbers with a vocabulary in C."], "stdio.h string.h",
+            ["Give every new word of the text the next number.", "Look up each word of the sentence.", "Use 0 for unknown words.", f"Fill up with -1 to the length {L}."], code,
+            f"A model works with numbers, so every word gets a fixed one. The text has {len(w)} different words. " + (f"{_and([chr(34) + x + chr(34) for x in dict.fromkeys(unk)])} {'are' if len(set(unk)) > 1 else 'is'} not among them and become{'' if len(set(unk)) > 1 else 's'} 0. " if unk else "All words of the sentence are known. ") + "The padding makes sentences equally long, so many of them fit into one table. The numbers are only names: word 5 is not larger than word 4, and that is why models turn them into vectors first.", "", f"{len(w)} words\n" + "".join(f"{v} " for v in pad) + "\n")
+
+
+def nl_bleu(R):
+    a = _sent(R, 4).split()
+    b = list(a)
+    for _ in range(R.randint(1, 3)):
+        i = R.randrange(len(b))
+        op = R.random()
+        if op < 0.4:
+            b[i] = R.choice(" ".join(_NLP_WHAT).split())
+        elif op < 0.7 and len(b) > 4:
+            del b[i]
+        else:
+            b.insert(i, R.choice(["very", "again", "now", "quickly"]))
+    if a == b:
+        return None
+    n, m = len(a), len(b)
+    D = [[max(i, j) if i * j == 0 else 0 for j in range(m + 1)] for i in range(n + 1)]
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            D[i][j] = min(D[i - 1][j] + 1, D[i][j - 1] + 1, D[i - 1][j - 1] + (a[i - 1] != b[j - 1]))
+    e = D[n][m]
+    r = 100 * e / n
+    code = _put(r'''int split(char *text, char **word) {
+    int n = 0;
+    for (char *w = strtok(text, " "); w != NULL && n < 32; w = strtok(NULL, " ")) {
+        word[n++] = w;
+    }
+    return n;
+}
+
+int main(void) {
+    char correct[] = "@a@";
+    char heard[] = "@b@";
+    char *a[32], *b[32];
+    int n = split(correct, a), m = split(heard, b), d[33][33];
+    for (int i = 0; i <= n; i++) {
+        for (int j = 0; j <= m; j++) {
+            if (i == 0 || j == 0) {
+                d[i][j] = i + j;
+                continue;
+            }
+            int best = d[i - 1][j - 1] + (strcmp(a[i - 1], b[j - 1]) != 0);     /* same word or replaced */
+            best = d[i - 1][j] + 1 < best ? d[i - 1][j] + 1 : best;             /* word missing */
+            best = d[i][j - 1] + 1 < best ? d[i][j - 1] + 1 : best;             /* extra word */
+            d[i][j] = best;
+        }
+    }
+    printf("%d errors in %d words, rate %.1f%%\n", d[n][m], n, 100.0 * d[n][m] / n);
+    return 0;
+}
+''', a=" ".join(a), b=" ".join(b))
+    if abs(r * 10 % 1 - 0.5) < 1e-6:
+        return None
+    return ([f'Compute the word error rate of "{" ".join(b)}" against the correct text "{" ".join(a)}".', f'How many words are wrong, missing or extra in "{" ".join(b)}" compared with "{" ".join(a)}"?', "Compute the word error rate in C."], "stdio.h string.h",
+            ["Split both texts into words.", "Fill a table with the fewest changes between all beginnings.", "Take the cheapest of replace, missing and extra.", "Divide the result by the number of correct words."], code,
+            f"The table finds the fewest word changes that turn one text into the other, here {e}. Divided by the {n} words of the correct text this gives {r:.1f}%. The rate judges speech recognition and typing. It can exceed 100% if many extra words appear, and it treats every word as equally important.", "", f"{e} errors in {n} words, rate {r:.1f}%\n")
+
+
+NLP_KINDS = [(nl_freq, 6), (nl_clean, 6), (nl_ngram, 5), (nl_next, 6), (nl_tfidf, 6), (nl_cosine, 5), (nl_mood, 5), (nl_stem, 4), (nl_bayes, 6), (nl_pairs, 1), (nl_vocab, 5), (nl_bleu, 4)]
+
+NLP_QA = [   # (wordings, the last one kept for the test; answer; entries for ask_wordings())
+    (["What is natural language processing?", "What can a program do with text?", "What are typical tasks of natural language processing?"],
+     "Natural language processing lets programs work with human language. Typical tasks are splitting text into words, sorting messages by topic, finding the mood of a review, translating, answering questions and predicting the next word. Most methods first turn words into numbers and then count, compare or learn from them.",
+     "@N natural language processing // text classification @V process text in C // start with natural language processing"),
+    (["What is tokenization?", "What are the tokens of a text?", "How is text split for a language model?"],
+     "Tokenization cuts text into pieces that get a number each. Pieces can be words, characters or parts of words. Words give a huge vocabulary with many unknown entries, while characters give long sequences. Word parts are the usual compromise: common words stay whole and rare ones are built from pieces.",
+     "@N tokenization // a text token @D a word token ~ a character token @V tokenize a text in C"),
+    (["What is byte pair encoding?", "How does a tokenizer learn word parts?", "Which pieces does byte pair encoding join?"],
+     "Byte pair encoding starts with single characters and counts which neighbors occur together most often. That pair becomes a new piece everywhere, and the counting starts again. After many rounds, common words and endings are single pieces. The saved list of joins is applied in the same order to split new text.",
+     "@N byte pair encoding @V write a byte pair encoding tokenizer in C"),
+    (["What are stop words?", "Should I always remove stop words?", "Why remove words like the and of?"],
+     "Stop words are very common words that say little about the topic, such as articles and short prepositions. Removing them makes word counts more telling and saves memory. Keep them when grammar or mood matters: without the word not, a negative sentence can look positive.",
+     "@N a stop word @V remove stop words in C"),
+    (["What is TF-IDF?", "How do I find the most important words of a document?", "Why do rare words get a higher weight?"],
+     "TF-IDF multiplies two factors: how often a word occurs in a document, and the logarithm of all documents divided by those that contain the word. A word gets a high weight if it is frequent here and rare elsewhere, because it then tells this document apart. Words that occur everywhere get a weight of 0.",
+     "@N TF-IDF // inverse document frequency @D a word count ~ TF-IDF @V compute TF-IDF in C"),
+    (["What is cosine similarity?", "How do I compare two texts?", "Why divide by the length of the vectors?"],
+     "Turn each text into a list of word counts and treat it as a vector. Cosine similarity is the dot product divided by both lengths. It is 1 if the proportions of the words are the same and 0 if no word is shared. Because of the division, a long text and a short one on the same topic still come out as similar.",
+     "@N cosine similarity // a bag of words @V compare two texts in C"),
+    (["What is an n-gram?", "What are bigrams good for?", "How do groups of neighboring words help?"],
+     "An n-gram is a group of n neighboring words or characters. Pairs are called bigrams and groups of three trigrams. They keep a little of the word order that single counts lose, so they help to predict the next word, detect a language or find similar spellings. Longer groups need much more text, because each one is rare.",
+     "@N an n-gram // a bigram @V count n-grams in C"),
+    (["What is a language model?", "How does a program predict the next word?", "What does a bigram model know?"],
+     "A language model gives a probability to every possible next word. The simplest one counts which word followed which in a text and picks the most frequent follower. It only sees one word back, so it loses the thread quickly. Neural models look at a long stretch of text and learn from far more examples.",
+     "@N a language model // a bigram model @D a bigram model ~ a neural language model @V write a next-word predictor in C"),
+    (["How does naive Bayes classify text?", "Why is naive Bayes called naive?", "How does a simple spam filter work?"],
+     "Count how often each word occurs in the examples of every class. For a new message, multiply the probabilities of its words for each class and take the class with the larger result. It is naive because it treats words as independent. Add 1 to every count so that an unseen word does not force the result to 0, and add logarithms instead of multiplying.",
+     "@N naive Bayes for text // a spam filter @V write a spam filter in C // classify text in C"),
+    (["What is sentiment analysis?", "How can a program tell if a review is positive?", "Why is the word not a problem for sentiment analysis?"],
+     "Sentiment analysis finds the mood of a text. The simple way uses a list with scores for good and bad words and adds them up. The word not turns the next word around, so it needs its own rule. Learned classifiers take the scores from labeled reviews. Irony stays hard for both.",
+     "@N sentiment analysis @D a word list ~ a learned classifier @V write a sentiment analysis in C"),
+    (["What is stemming?", "What is the difference between stemming and lemmatization?", "Why reduce words to a stem?"],
+     "Stemming cuts endings off with simple rules, so walking and walked both become walk. That way a search finds all forms of a word. The result is not always a real word. Lemmatization uses a dictionary and grammar to find the true base form, for example went to go, which is more exact but slower.",
+     "@N stemming // lemmatization @D stemming ~ lemmatization @V write a stemmer in C"),
+    (["What is a word embedding?", "How are words turned into vectors?", "What is the difference between one-hot vectors and embeddings?"],
+     "A one-hot vector has one place per word, with a single 1, so all words are equally far apart. An embedding is a short list of learned numbers per word. Words used in similar ways end up with similar vectors, so their distance has a meaning. In a program it is a table: the word number selects the row.",
+     "@N a word embedding // a one-hot vector @D a one-hot vector ~ an embedding @V look up a word embedding in C"),
+    (["What is the word error rate?", "How is speech recognition measured?", "How do I count wrong words in a transcript?"],
+     "The word error rate counts how many words must be replaced, added or removed to turn a transcript into the correct text, and divides by the number of correct words. The fewest changes are found with a table, as for the edit distance of two strings. It can be above 100% if there are many extra words.",
+     "@N the word error rate @D the word error rate ~ accuracy @V compute the word error rate in C"),
+]
+
+
+def make_nlp(seed, tests, taken):
+    """Natural language processing: (documents, test items, checks to run)."""
+    return make_area(seed, 461, "nlp", NLP_KINDS, NLP_QA, 2600, 110, 14, tests, taken)
+
+
+# ----------------------------------------------------------------------------- deep learning and the optimization behind it
+# Written for this dataset with small made-up weights and data. Python repeats every calculation, so the output is known.
+def _sig(x):
+    return 1 / (1 + math.exp(-x))
+
+
+def _tie(vals, d):
+    """True if C and Python might round one of the values differently."""
+    return any(abs(abs(v) * 10 ** d % 1 - 0.5) < 1e-5 for v in vals)
+
+
+def _r1(R, lo=-1.0, hi=1.0):
+    v = 0
+    while v == 0:
+        v = round(R.uniform(lo, hi), 1)
+    return v
+
+
+def dl_backprop(R):
+    x, t, lr = [R.choice([0.5, 1, 2, -1, 1.5]) for _ in range(2)], R.choice([0, 1]), R.choice([0.1, 0.5, 1])
+    w = [[_r1(R) for _ in range(2)] for _ in range(2)]
+    v = [_r1(R) for _ in range(2)]
+    def forward():
+        h = [_sig(w[i][0] * x[0] + w[i][1] * x[1]) for i in range(2)]
+        y = _sig(v[0] * h[0] + v[1] * h[1])
+        return h, y
+    w0, v0 = [list(r) for r in w], list(v)
+    h, y = forward()
+    d = (y - t) * y * (1 - y)
+    dh = [d * v[i] * h[i] * (1 - h[i]) for i in range(2)]
+    for i in range(2):
+        v[i] -= lr * d * h[i]
+        for j in range(2):
+            w[i][j] -= lr * dh[i] * x[j]
+    _, y2 = forward()
+    vals = [y, y2] + v + w[0] + w[1]
+    if _tie(vals, 4) or any(abs(q) < 1e-4 for q in vals):
+        return None
+    code = _put(r'''static double w[2][2] = {{@w0@}, {@w1@}};     /* inputs to hidden */
+static double v[2] = {@v@};                   /* hidden to output */
+
+double sigmoid(double x) {
+    return 1 / (1 + exp(-x));
+}
+
+double forward(const double *x, double *h) {
+    for (int i = 0; i < 2; i++) {
+        h[i] = sigmoid(w[i][0] * x[0] + w[i][1] * x[1]);
+    }
+    return sigmoid(v[0] * h[0] + v[1] * h[1]);
+}
+
+int main(void) {
+    const double x[2] = {@x@}, target = @t@, rate = @lr@;
+    double h[2], y = forward(x, h);
+    printf("output before %.4f\n", y);
+    double out = (y - target) * y * (1 - y);        /* error at the input of the last neuron */
+    for (int i = 0; i < 2; i++) {
+        double back = out * v[i] * h[i] * (1 - h[i]);       /* its share for hidden neuron i */
+        v[i] -= rate * out * h[i];
+        for (int j = 0; j < 2; j++) {
+            w[i][j] -= rate * back * x[j];
+        }
+    }
+    printf("new weights %.4f %.4f %.4f %.4f, %.4f %.4f\n", w[0][0], w[0][1], w[1][0], w[1][1], v[0], v[1]);
+    printf("output after %.4f\n", forward(x, h));
+    return 0;
+}
+''', w0=_js(w0[0]), w1=_js(w0[1]), v=_js(v0), x=_js(x), t=t, lr=lr)
+    return ([f"Do one step of backpropagation for a network with 2 inputs, 2 hidden sigmoid neurons and 1 output. Input {_js(x)}, target {t}, learning rate {lr}, weights {_js(w0[0] + w0[1])} and {_js(v0)}.", f"Train a 2-2-1 network for one step on input ({_js(x)}) with target {t} and print the output before and after.", "Write one backpropagation step for a small neural network in C."], "stdio.h math.h",
+            ["Compute the hidden values and the output.", "Compute the error at the output neuron.", "Pass it back through the output weights to the hidden neurons.", "Move every weight against its gradient."], code,
+            f"The forward pass gives {y:.4f}, while the target is {t}. The chain rule splits this error: each weight is changed by the error of its neuron times the value that came in through it. The hidden error is computed before the output weight changes, because the old weight carried the signal. After the step the output is {y2:.4f}, {'closer to' if abs(y2 - t) < abs(y - t) else 'not closer to'} the target. Training repeats this for many examples.", "",
+            f"output before {y:.4f}\nnew weights {_jf(w[0] + w[1], 4, ' ')}, {_jf(v, 4, ' ')}\noutput after {y2:.4f}\n")
+
+
+def dl_gates(R):
+    name, T = R.choice([("XOR", [0, 1, 1, 0]), ("AND", [0, 0, 0, 1]), ("OR", [0, 1, 1, 1]), ("NAND", [1, 1, 1, 0]), ("XNOR", [1, 0, 0, 1])])
+    H, lr, ep = R.choice([3, 4]), R.choice([0.5, 1.0]), R.choice([2000, 3000, 4000])
+    seed = R.randint(1, 999)
+    s = seed
+    def rnd():
+        nonlocal s
+        s = (s * 1664525 + 1013904223) & 0xFFFFFFFF
+        return (s >> 16) / 32768.0 - 1
+    w = [[rnd() for _ in range(3)] for _ in range(H)]
+    v = [rnd() for _ in range(H + 1)]
+    X = [(0, 0), (0, 1), (1, 0), (1, 1)]
+    def fwd(a, b):
+        h = [math.tanh(r[0] * a + r[1] * b + r[2]) for r in w]
+        z = v[H]
+        for i in range(H):
+            z += v[i] * h[i]
+        return h, _sig(z)
+    for _ in range(ep):
+        for (a, b), t in zip(X, T):
+            h, y = fwd(a, b)
+            d = y - t
+            for i in range(H):
+                g = d * v[i] * (1 - h[i] * h[i])
+                v[i] -= lr * d * h[i]
+                w[i][0] -= lr * g * a
+                w[i][1] -= lr * g * b
+                w[i][2] -= lr * g
+            v[H] -= lr * d
+    ys = [fwd(a, b)[1] for a, b in X]
+    if any(abs(y - t) > 0.05 for y, t in zip(ys, T)) or any(abs(y * 100 % 1 - 0.5) < 0.01 for y in ys):
+        return None
+    code = _put(r'''#define HIDDEN @H@
+
+static double w[HIDDEN][3], v[HIDDEN + 1], h[HIDDEN];       /* the last weight of each is the bias */
+static uint32_t state = @seed@;
+
+double start_weight(void) {                         /* pseudo random, from -1 to 1 */
+    state = state * 1664525u + 1013904223u;
+    return (state >> 16) / 32768.0 - 1;
+}
+
+double forward(const int *x) {
+    double z = v[HIDDEN];
+    for (int i = 0; i < HIDDEN; i++) {
+        h[i] = tanh(w[i][0] * x[0] + w[i][1] * x[1] + w[i][2]);
+    }
+    for (int i = 0; i < HIDDEN; i++) {
+        z += v[i] * h[i];
+    }
+    return 1 / (1 + exp(-z));
+}
+
+int main(void) {
+    const int x[4][2] = {{0, 0}, {0, 1}, {1, 0}, {1, 1}}, target[4] = {@T@};
+    const double rate = @lr@;
+    for (int i = 0; i < HIDDEN * 3; i++) {
+        w[i / 3][i % 3] = start_weight();
+    }
+    for (int i = 0; i <= HIDDEN; i++) {
+        v[i] = start_weight();
+    }
+    for (int epoch = 0; epoch < @ep@; epoch++) {
+        for (int k = 0; k < 4; k++) {
+            double d = forward(x[k]) - target[k];
+            for (int i = 0; i < HIDDEN; i++) {
+                double g = d * v[i] * (1 - h[i] * h[i]);    /* slope of tanh is 1 - h^2 */
+                v[i] -= rate * d * h[i];
+                w[i][0] -= rate * g * x[k][0];
+                w[i][1] -= rate * g * x[k][1];
+                w[i][2] -= rate * g;
+            }
+            v[HIDDEN] -= rate * d;
+        }
+    }
+    for (int k = 0; k < 4; k++) {
+        printf("%d %d -> %.2f\n", x[k][0], x[k][1], forward(x[k]));
+    }
+    return 0;
+}
+''', H=H, seed=seed, T=_js(T), lr=lr, ep=ep)
+    return ([f"Train a neural network with {H} hidden tanh neurons to learn {name} (seed {seed}, learning rate {lr}, {ep} epochs).", f"Teach a small network the {name} function with backpropagation, {H} hidden neurons and {ep} epochs.", f"Train a neural network on {name} in C."], "stdio.h stdint.h math.h",
+            ["Start with small random weights.", "Run each of the four examples forward.", "Pass the error back and adjust all weights.", f"Repeat {ep} times and print the four outputs."], code,
+            (f"No straight line separates the ones of {name} from its zeros, so a single neuron cannot learn it. The {H} hidden neurons bend the input space until it works. " if name in ("XOR", "XNOR") else f"A single neuron could learn {name}, because one straight line separates its ones from its zeros. The network with {H} hidden neurons learns it too and shows how the full training loop works. ") + f"With a sigmoid output and the cross-entropy loss, the error of the last neuron is just output minus target. After {ep} epochs the outputs are within 0.05 of {_js(T)}. Different start weights would give slightly different numbers.", "", "".join(f"{a} {b} -> {y:.2f}\n" for (a, b), y in zip(X, ys)))
+
+
+def dl_conv(R):
+    n = R.choice([5, 6])
+    m = [[R.randint(0, 5) for _ in range(n)] for _ in range(n)]
+    k = R.choice([[[1, 0], [0, -1]], [[1, -1], [1, -1]], [[1, 1], [-1, -1]], [[0, 1], [1, 0]], [[1, 2], [0, -1]]]) if n == 5 else [[R.randint(-1, 1) for _ in range(3)] for _ in range(3)]
+    ks = len(k)
+    b = R.randint(-2, 2)
+    o = n - ks + 1
+    f = [[max(0, b + sum(k[i][j] * m[r + i][c + j] for i in range(ks) for j in range(ks))) for c in range(o)] for r in range(o)]
+    p = [[max(f[r][c], f[r][c + 1], f[r + 1][c], f[r + 1][c + 1]) for c in range(0, o - 1, 2)] for r in range(0, o - 1, 2)]
+    if not any(map(any, f)) or not any(map(any, k)):
+        return None
+    code = _put(r'''#define N @n@
+#define K @ks@
+#define OUT (N - K + 1)
+
+int main(void) {
+    const int in[N][N] = {
+@rows@
+    };
+    const int kernel[K][K] = {@k@}, bias = @b@;
+    int map[OUT][OUT];
+    puts("feature map");
+    for (int r = 0; r < OUT; r++) {
+        for (int c = 0; c < OUT; c++) {
+            int sum = bias;
+            for (int i = 0; i < K; i++) {
+                for (int j = 0; j < K; j++) {
+                    sum += kernel[i][j] * in[r + i][c + j];
+                }
+            }
+            map[r][c] = sum > 0 ? sum : 0;          /* ReLU */
+            printf("%4d", map[r][c]);
+        }
+        printf("\n");
+    }
+    puts("max pooling");
+    for (int r = 0; r + 1 < OUT; r += 2) {
+        for (int c = 0; c + 1 < OUT; c += 2) {
+            int top = 0;
+            for (int i = 0; i < 4; i++) {
+                int v = map[r + i / 2][c + i % 2];
+                top = v > top ? v : top;
+            }
+            printf("%4d", top);
+        }
+        printf("\n");
+    }
+    return 0;
+}
+''', n=n, ks=ks, rows=_grid(m), k=", ".join("{" + _js(r) + "}" for r in k), b=b)
+    kt = "; ".join(_js(r, " ") for r in k)
+    return ([f"Run the {n} x {n} input {'; '.join(_js(r, ' ') for r in m)} through a convolution layer with the kernel {kt} and bias {b}, then ReLU and 2 x 2 max pooling.", f"Compute the feature map and the max pooling of a convolution with kernel {kt}, bias {b}.", "Write a convolution layer with ReLU and max pooling in C."], "stdio.h",
+            ["Slide the kernel over the input.", "Add the products and the bias, then cut negative sums to 0.", "Keep the largest value of each 2 x 2 block."], code,
+            f"The same {ks * ks} weights and one bias are used at every place, so the layer needs only {ks * ks + 1} parameters, no matter how large the input is. Without padding the map shrinks from {n} to {n} - {ks} + 1 = {o} per side. The top left value is {f[0][0]}. Pooling then keeps the strongest answer of each block, which makes the result smaller and less sensitive to small shifts.", "",
+            "feature map\n" + "".join("".join(f"{v:4d}" for v in r) + "\n" for r in f) + "max pooling\n" + "".join("".join(f"{v:4d}" for v in r) + "\n" for r in p))
+
+
+def dl_attention(R):
+    n = R.choice([3, 3, 4])
+    q = [[R.randint(0, 2) for _ in range(2)] for _ in range(n)]
+    v = [R.choice([1, 2, 3, 5, 10, -1, -2]) for _ in range(n)]
+    causal = R.random() < 0.5
+    out, vals, first = "", [], None
+    for i in range(n):
+        m = i + 1 if causal else n
+        e = [math.exp((q[i][0] * q[j][0] + q[i][1] * q[j][1]) / math.sqrt(2)) for j in range(m)]
+        tot = 0.0
+        for x in e:
+            tot += x
+        a = [x / tot for x in e] + [0.0] * (n - m)
+        y = sum(p * z for p, z in zip(a, v))
+        vals += a + [y]
+        if abs(y) < 6e-4:
+            return None
+        out += f"token {i}: weights {_jf(a, 3, ' ')}, output {y:.3f}\n"
+        last = a
+    if _tie(vals, 3) or len({tuple(x) for x in q}) == 1:
+        return None
+    code = _put(r'''#define N @n@                                         /* tokens */
+
+int main(void) {
+    const double key[N][2] = {@q@};     /* also used as queries */
+    const double value[N] = {@v@};
+    for (int i = 0; i < N; i++) {
+        double weight[N] = {0}, total = 0, out = 0;
+        for (int j = 0; j < @lim@; j++) {@note@
+            double score = key[i][0] * key[j][0] + key[i][1] * key[j][1];
+            weight[j] = exp(score / sqrt(2));       /* 2 is the length of a key */
+            total += weight[j];
+        }
+        printf("token %d: weights", i);
+        for (int j = 0; j < N; j++) {
+            weight[j] /= total;
+            out += weight[j] * value[j];
+            printf(" %.3f", weight[j]);
+        }
+        printf(", output %.3f\n", out);
+    }
+    return 0;
+}
+''', n=n, q=", ".join("{" + _js(x) + "}" for x in q), v=_js(v), lim="= i" if False else ("i + 1" if causal else "N"), note="                /* only this token and earlier ones */" if causal else "")
+    return ([f"Compute {'causal ' if causal else ''}self-attention for {n} tokens with the vectors {', '.join('(' + _js(x) + ')' for x in q)} and the values {_js(v)}.", f"Print the attention weights and outputs of {n} tokens{', where each token sees only itself and earlier ones' if causal else ''}. Vectors {', '.join('(' + _js(x) + ')' for x in q)}, values {_js(v)}.", f"Write {'causal ' if causal else ''}self-attention in C."], "stdio.h math.h",
+            ["Compare the token with the others by dot products." if not causal else "Compare the token with itself and all earlier ones by dot products.", "Divide by the square root of the vector length.", "Turn the scores into weights that add up to 1.", "Average the values with these weights."], code,
+            f"Attention lets each token collect information from the tokens that fit it best. A larger dot product means a better fit and gets a larger weight. For the last token the weights are {_jf(last, 3)}. " + ("Token 0 can only look at itself, so its output is its own value. Hiding later tokens is needed when a model learns to predict the next one, because it must not see the answer. " if causal else "Every token sees all others here, as in models that read a whole text at once. ") + "In a full model, learned matrices first turn each token into separate queries, keys and values.", "", out)
+
+
+def dl_layernorm(R):
+    batch = R.random() < 0.5
+    r, c = R.randint(2, 4) if not batch else R.randint(3, 5), R.randint(3, 5) if not batch else R.randint(2, 3)
+    m = [[R.randint(-5, 12) for _ in range(c)] for _ in range(r)]
+    out = [[0.0] * c for _ in range(r)]
+    for g in (range(c) if batch else range(r)):
+        x = [m[i][g] for i in range(r)] if batch else m[g]
+        mean = sum(x) / len(x)
+        var = sum((v - mean) ** 2 for v in x) / len(x)
+        if var < 0.1:
+            return None
+        for i, v in enumerate(x):
+            y = (v - mean) / math.sqrt(var + 1e-5)
+            if batch:
+                out[i][g] = y
+            else:
+                out[g][i] = y
+    if _tie(sum(out, []), 3) or any(1e-9 < abs(v) < 6e-4 for v in sum(out, [])):
+        return None
+    A, B = ("COLS", "ROWS") if batch else ("ROWS", "COLS")
+    ix = "x[i][g]" if batch else "x[g][i]"
+    code = _put(r'''#define ROWS @r@                                      /* examples */
+#define COLS @c@                                      /* features */
+
+int main(void) {
+    double x[ROWS][COLS] = {
+@rows@
+    };
+    for (int g = 0; g < @A@; g++) {                /* one @what@ after the other */
+        double mean = 0, var = 0;
+        for (int i = 0; i < @B@; i++) {
+            mean += @ix@ / @B@;
+        }
+        for (int i = 0; i < @B@; i++) {
+            var += (@ix@ - mean) * (@ix@ - mean) / @B@;
+        }
+        for (int i = 0; i < @B@; i++) {
+            @ix@ = (@ix@ - mean) / sqrt(var + 1e-5);
+        }
+    }
+    for (int r = 0; r < ROWS; r++) {
+        for (int c = 0; c < COLS; c++) {
+            printf("%8.3f", fabs(x[r][c]) < 5e-4 ? 0 : x[r][c]);
+        }
+        printf("\n");
+    }
+    return 0;
+}
+''', r=r, c=c, rows=_grid(m), A=A, B=B, ix=ix, what="feature" if batch else "example")
+    n = "feature standardization" if batch else "layer normalization"
+    return ([f"Apply {n} to the {r} x {c} table {'; '.join(_js(x, ' ') for x in m)} (rows are examples).", f"Normalize each {'column (feature)' if batch else 'row (example)'} of {'; '.join(_js(x, ' ') for x in m)} to mean 0 and variance 1.", "Standardize the features of a data set in C." if batch else "Write layer normalization in C."], "stdio.h math.h",
+            [f"Compute the mean of each {'column' if batch else 'row'}.", "Compute the variance around it.", "Subtract the mean and divide by the square root of the variance."], code,
+            (f"Each column is one feature, and after this step it has the mean 0 and the variance 1 over the {r} examples. Features with large numbers no longer drown out the others, and gradient descent gets a rounder valley to walk through. New examples must be changed with the same mean and variance, not with their own. " if batch else f"Layer normalization works on one example across its {c} features, so each row ends with the mean 0. It does not depend on other examples, which is why language models prefer it. ") + "Values in a steady range make training faster and more stable. The tiny number 1e-5 avoids a division by 0.", "", "".join("".join(f"{0.0 if abs(v) < 5e-4 else v:8.3f}" for v in x) + "\n" for x in out))
+
+
+def dl_rnn(R):
+    gru = R.random() < 0.5
+    x = [R.choice([0, 1, 1, -1, 2, 0.5]) for _ in range(R.randint(4, 6))]
+    a, b, c = R.choice([0.5, 0.8, 1.0, -0.5]), R.choice([0.3, 0.5, 0.9]), _r1(R, -0.3, 0.3)
+    h, hs = 0.0, []
+    for v in x:
+        if gru:
+            z = _sig(a * v + b * h + c)
+            n = math.tanh(b * v + a * h)
+            h = (1 - z) * h + z * n
+        else:
+            h = math.tanh(a * v + b * h + c)
+        hs.append(h)
+    if _tie(hs, 4) or any(1e-9 < abs(v) < 6e-5 for v in hs):
+        return None
+    body = "        double gate = 1 / (1 + exp(-(A * x[t] + B * h + C)));       /* 0 keeps, 1 replaces */\n        double fresh = tanh(B * x[t] + A * h);\n        h = (1 - gate) * h + gate * fresh;" if gru else "        h = tanh(A * x[t] + B * h + C);             /* new input and old memory */"
+    code = _put(r'''#define A @a@
+#define B @b@
+#define C @c@
+
+int main(void) {
+    const double x[] = {@x@};
+    double h = 0;                                   /* the memory of the network */
+    for (int t = 0; t < (int)(sizeof x / sizeof x[0]); t++) {
+@body@
+        printf("step %d: input %g, state %.4f\n", t, x[t], h);
+    }
+    return 0;
+}
+''', a=a, b=f"{b}", c=f"({c})" if c < 0 else c, x=_js(x), body=body).replace("#define A -", "#define A (-").replace("(-0.5\n", "(-0.5)\n")
+    k = "gated recurrent unit with one update gate" if gru else "simple recurrent neuron"
+    return ([f"Run the sequence {_js(x)} through a {k} (weights {a} and {b}, bias {c}) and print the state after each step.", f"Compute the hidden states of a {k} for the inputs {_js(x)}.", f"Write a {'gated recurrent unit' if gru else 'recurrent neural network step'} in C."], "stdio.h math.h",
+            ["Start with an empty memory.", "Compute how much to replace." if gru else "Combine the new input with the old state.", "Mix the old state with the new candidate." if gru else "Squash the sum with tanh.", "Continue with the next input."], code,
+            f"The state carries information from earlier inputs, so the same input can give different results at different times. It starts at 0, is {hs[0]:.4f} after the first input and {hs[-1]:.4f} at the end. " + ("The gate decides at each step how much of the old state stays, which helps the memory to last longer. A full gated unit has a second gate that can hide the old state from the candidate." if gru else f"The old state is multiplied by {b} each time, so early inputs fade away. Over long sequences this makes learning hard, and gated units were invented to keep information longer."), "", "".join(f"step {t}: input {v:g}, state {s:.4f}\n" for t, (v, s) in enumerate(zip(x, hs))))
+
+
+def dl_xent(R):
+    n = R.randint(3, 4)
+    z = [round(R.uniform(-2, 4), 1) for _ in range(n)]
+    t = R.randrange(n)
+    m = max(z)
+    e = [math.exp(v - m) for v in z]
+    s = 0.0
+    for v in e:
+        s += v
+    p = [v / s for v in e]
+    loss = -math.log(p[t])
+    g = [v - (i == t) for i, v in enumerate(p)]
+    if _tie(p + g + [loss], 4) or any(abs(v) < 6e-5 for v in p + g):
+        return None
+    code = _put(r'''#define N @n@
+
+int main(void) {
+    const double z[N] = {@z@};             /* raw scores of the network */
+    const int target = @t@;
+    double top = z[0], sum = 0, p[N];
+    for (int i = 1; i < N; i++) {
+        top = z[i] > top ? z[i] : top;
+    }
+    for (int i = 0; i < N; i++) {
+        p[i] = exp(z[i] - top);                     /* subtracting the largest avoids an overflow */
+        sum += p[i];
+    }
+    for (int i = 0; i < N; i++) {
+        p[i] /= sum;
+        printf("class %d: probability %.4f, gradient %+.4f\n", i, p[i], p[i] - (i == target));
+    }
+    printf("loss %.4f\n", -log(p[target]));
+    return 0;
+}
+''', n=n, z=_js(z), t=t)
+    return ([f"Compute the softmax probabilities, the cross-entropy loss and its gradient for the scores {_js(z)} with the correct class {t}.", f"What is the cross-entropy loss of the scores {_js(z)} if class {t} is right?", "Compute the cross-entropy loss and its gradient in C."], "stdio.h math.h",
+            ["Turn the scores into probabilities with softmax.", "Take minus the logarithm of the correct class's probability.", "Compute the gradient as probability minus 1 for the correct class, and the probability itself for the others."], code,
+            f"The correct class has the probability {p[t]:.4f}, so the loss is -log({p[t]:.4f}) = {loss:.4f}. A sure and correct answer would give 0, and a sure but wrong one a very large value. The gradient is simply probability minus target: it is negative for the correct class, so a step against it raises that score and lowers the others. The gradients always add up to 0.", "", "".join(f"class {i}: probability {a:.4f}, gradient {b:+.4f}\n" for i, (a, b) in enumerate(zip(p, g))) + f"loss {loss:.4f}\n")
+
+
+def dl_optim(R):
+    k = [R.choice([1, 2]), R.choice([10, 20])]
+    x0 = [R.choice([-4, -3, 3, 4, 5]), R.choice([-3, -2, 2, 3])]
+    n, lr = R.choice([10, 20, 50]), R.choice([0.02, 0.04, 0.05])
+    alr, mu = R.choice([0.1, 0.2, 0.3]), 0.9
+    def run(kind):
+        x, m, v = [float(q) for q in x0], [0.0, 0.0], [0.0, 0.0]
+        for t in range(1, n + 1):
+            for i in range(2):
+                g = k[i] * x[i]
+                if kind == 0:
+                    x[i] -= lr * g
+                elif kind == 1:
+                    m[i] = mu * m[i] + g
+                    x[i] -= lr * m[i]
+                else:
+                    m[i] = 0.9 * m[i] + 0.1 * g
+                    v[i] = 0.999 * v[i] + 0.001 * g * g
+                    x[i] -= alr * (m[i] / (1 - 0.9 ** t)) / (math.sqrt(v[i] / (1 - 0.999 ** t)) + 1e-8)
+        return 0.5 * (k[0] * x[0] * x[0] + k[1] * x[1] * x[1]), x
+    r = [run(i) for i in range(3)]
+    f0 = 0.5 * (k[0] * x0[0] ** 2 + k[1] * x0[1] ** 2)
+    if _tie([a for a, _ in r], 4) or max(a for a, _ in r) > 5 * f0:
+        return None
+    code = _put(r'''double loss(const double *x) {                      /* a narrow valley with the minimum at (0, 0) */
+    return 0.5 * (@k0@ * x[0] * x[0] + @k1@ * x[1] * x[1]);
+}
+
+int main(void) {
+    static const char *name[] = {"gradient descent", "momentum", "Adam"};
+    const double steep[2] = {@k0@, @k1@};
+    for (int kind = 0; kind < 3; kind++) {
+        double x[2] = {@x@}, m[2] = {0}, v[2] = {0};
+        for (int t = 1; t <= @n@; t++) {
+            for (int i = 0; i < 2; i++) {
+                double g = steep[i] * x[i];
+                if (kind == 0) {
+                    x[i] -= @lr@ * g;
+                } else if (kind == 1) {
+                    m[i] = 0.9 * m[i] + g;          /* keep most of the last direction */
+                    x[i] -= @lr@ * m[i];
+                } else {
+                    m[i] = 0.9 * m[i] + 0.1 * g;                /* average gradient */
+                    v[i] = 0.999 * v[i] + 0.001 * g * g;        /* average squared gradient */
+                    x[i] -= @alr@ * (m[i] / (1 - pow(0.9, t))) / (sqrt(v[i] / (1 - pow(0.999, t))) + 1e-8);
+                }
+            }
+        }
+        printf("%s: %.4f\n", name[kind], loss(x));
+    }
+    return 0;
+}
+''', k0=k[0], k1=k[1], x=_js(x0), n=n, lr=lr, alr=alr)
+    names = ["gradient descent", "momentum", "Adam"]
+    best = min(range(3), key=lambda i: r[i][0])
+    return ([f"Compare gradient descent, momentum and Adam on 0.5({k[0]}x^2 + {k[1]}y^2) from ({_js(x0)}) after {n} steps (rate {lr}, Adam rate {alr}).", f"Minimize 0.5({k[0]}x^2 + {k[1]}y^2) with three optimizers for {n} steps and print the final loss of each.", "Compare gradient descent, momentum and Adam in C."], "stdio.h math.h",
+            ["Compute the gradient in both directions.", "Move plainly, with momentum, or with Adam's scaled step.", f"Do this {n} times from the same start.", "Print the loss of each method."], code,
+            f"The valley is {k[1] // k[0]} times steeper in y than in x, so one learning rate cannot suit both directions. Momentum adds up past gradients and gains speed along the flat direction. Adam divides by the typical size of each gradient, so both directions move at a similar pace. The loss starts at {f0:g}, and {names[best]} is lowest after {n} steps here with {r[best][0]:.4f}. With other rates or more steps the order can change, so optimizers are compared by trying them.".replace("0.5(1x", "0.5(x"), "", "".join(f"{a}: {q[0]:.4f}\n" for a, q in zip(names, r)))
+
+
+def dl_activation(R):
+    xs = sorted(R.sample([-3, -2, -1.5, -1, -0.5, 0, 0.5, 1, 1.5, 2, 3], R.randint(3, 5)))
+    kind = R.randrange(4)
+    f = [lambda x: (max(0.0, x), 1.0 if x > 0 else 0.0), lambda x: (math.tanh(x), 1 - math.tanh(x) ** 2), lambda x: (_sig(x), _sig(x) * (1 - _sig(x))), lambda x: (x if x > 0 else 0.1 * x, 1.0 if x > 0 else 0.1)][kind]
+    name = ["ReLU", "tanh", "sigmoid", "leaky ReLU"][kind]
+    v = [f(x) for x in xs]
+    if _tie([q for p in v for q in p], 4):
+        return None
+    fc = ["x > 0 ? x : 0", "tanh(x)", "1 / (1 + exp(-x))", "x > 0 ? x : 0.1 * x"][kind]
+    sc = ["x > 0 ? 1 : 0", "1 - y * y", "y * (1 - y)", "x > 0 ? 1 : 0.1"][kind]
+    code = _put(r'''int main(void) {
+    const double in[] = {@x@}, h = 1e-6;
+    for (int i = 0; i < (int)(sizeof in / sizeof in[0]); i++) {
+        double x = in[i], y = @f@;
+        double slope = @s@;
+        printf("x = %g: value %.4f, slope %.4f\n", x, y, slope);
+        if (x != 0) {                               /* check the slope with a tiny step */
+            double a = x;
+            x = a + h;
+            double up = @f@;
+            x = a - h;
+            double down = @f@;
+            if (fabs((up - down) / (2 * h) - slope) > 1e-4) {
+                puts("the slope is wrong");
+            }
+        }
+    }
+    return 0;
+}
+''', x=_js(xs), f=fc, s=sc)
+    why = ["ReLU passes positive values and blocks negative ones. Its slope is 1 or 0, so it is cheap and does not weaken the gradient in deep networks. At 0 the slope is not defined, and 0 is the usual choice. A neuron that only ever gets negative sums stops learning.",
+           "The slope of tanh can be computed from its own output as 1 - y^2, so no second function call is needed. The values lie between -1 and 1 and are centered at 0. For large inputs the slope is almost 0, and learning becomes slow.",
+           "The slope of the sigmoid follows from its output as y(1 - y). It is never larger than 0.25, so the gradient shrinks at every layer, and deep networks learn slowly with it. It is still the right choice for the output of a yes or no question.",
+           "Leaky ReLU lets a small part of negative values through, so its slope is never 0 and no neuron stops learning completely. For positive values it behaves like plain ReLU."][kind]
+    return ([f"Print the value and the slope of {name} for {_js(xs)}{' (factor 0.1 for negative inputs)' if kind == 3 else ''} and check the slope numerically.", f"Compute {name} and its derivative at {_js(xs)}.", f"Write {name} and its derivative in C."], "stdio.h math.h",
+            [f"Compute {name} for each input.", "Compute the slope from the formula.", "Compare it with a tiny step to both sides."], code, why + " The numerical check prints a warning only if a formula is wrong, which is a cheap way to find mistakes in training code.", "", "".join(f"x = {x:g}: value {a:.4f}, slope {b:.4f}\n" for x, (a, b) in zip(xs, v)))
+
+
+def dl_logit(R):
+    p = sorted(R.sample([0.01, 0.05, 0.1, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 0.75, 0.8, 0.9, 0.95, 0.99], R.randint(3, 5)))
+    d = R.choice([0.5, 1, 2, -1])
+    v = [math.log(q / (1 - q)) for q in p]
+    s = [_sig(x + d) for x in v]
+    if _tie(v + s, 4):
+        return None
+    code = _put(r'''double logit(double p) {                            /* logarithm of the odds */
+    return log(p / (1 - p));
+}
+
+double sigmoid(double x) {                          /* the way back */
+    return 1 / (1 + exp(-x));
+}
+
+int main(void) {
+    const double p[] = {@p@};
+    for (int i = 0; i < (int)(sizeof p / sizeof p[0]); i++) {
+        double z = logit(p[i]);
+        printf("p = %.2f: logit %.4f, after adding @d@: %.4f\n", p[i], fabs(z) < 1e-12 ? 0 : z, sigmoid(z + @d@));
+    }
+    return 0;
+}
+''', p=_js(p), d=d)
+    q = p[-1]
+    return ([f"Compute the logit of the probabilities {_js(p)}, add {d} and turn the results back into probabilities.", f"Convert {_js(p)} to log-odds and back after a shift of {d}.", "Write the logit function and its inverse in C."], "stdio.h math.h",
+            ["Divide each probability by its opposite to get the odds.", "Take the logarithm.", f"Add {d}.", "Use the sigmoid to go back."], code,
+            f"The logit stretches the range from 0 to 1 over the whole number line: 0.5 becomes 0, and values near 0 or 1 become very large in size. For {q} the odds are {q / (1 - q):.4g} to 1. Adding {d} multiplies the odds by e^{d} = {math.exp(d):.4f}, and the sigmoid always returns a valid probability. Logistic regression works on this scale, because a straight line may take any value there.", "", "".join(f"p = {a:.2f}: logit {0.0 if abs(b) < 1e-12 else b:.4f}, after adding {d}: {c:.4f}\n" for a, b, c in zip(p, v, s)))
+
+
+def dl_logreg(R):
+    cut = R.choice([3, 4, 5])
+    xs = sorted(R.sample(range(0, 10), R.randint(5, 7)))
+    ys = [int(x > cut) for x in xs]
+    if sum(ys) in (0, len(ys)):
+        return None
+    if R.random() < 0.5:
+        i = next(j for j, y in enumerate(ys) if y)
+        ys[i], ys[i - 1] = ys[i - 1], ys[i]
+    lr, ep = R.choice([0.05, 0.1]), R.choice([1000, 2000, 5000])
+    w = b = 0.0
+    n = len(xs)
+    for _ in range(ep):
+        gw = gb = 0.0
+        for x, y in zip(xs, ys):
+            e = _sig(w * x + b) - y
+            gw += e * x
+            gb += e
+        w -= lr * gw / n
+        b -= lr * gb / n
+    ps = [_sig(w * x + b) for x in xs]
+    if w < 0.01 or _tie([w, b, -b / w] + ps, 3):
+        return None
+    ok = sum((p > 0.5) == bool(y) for p, y in zip(ps, ys))
+    code = _put(r'''#define N @n@
+
+int main(void) {
+    const double x[N] = {@x@};
+    const int y[N] = {@y@};
+    double w = 0, b = 0;
+    for (int epoch = 0; epoch < @ep@; epoch++) {
+        double gw = 0, gb = 0;
+        for (int i = 0; i < N; i++) {
+            double error = 1 / (1 + exp(-(w * x[i] + b))) - y[i];
+            gw += error * x[i];
+            gb += error;
+        }
+        w -= @lr@ * gw / N;
+        b -= @lr@ * gb / N;
+    }
+    int correct = 0;
+    for (int i = 0; i < N; i++) {
+        double p = 1 / (1 + exp(-(w * x[i] + b)));
+        correct += (p > 0.5) == y[i];
+        printf("x = %g: %.3f (is %d)\n", x[i], p, y[i]);
+    }
+    printf("w %.3f, b %.3f, border %.3f, %d of %d correct\n", w, b, -b / w, correct, N);
+    return 0;
+}
+''', n=n, x=_js(xs), y=_js(ys), ep=ep, lr=lr)
+    return ([f"Fit a logistic regression to x = {_js(xs)} with the labels {_js(ys)} by gradient descent ({ep} epochs, rate {lr}).", f"Predict the probability of label 1 from x. Data: x = {_js(xs)}, labels {_js(ys)}.", "Train a logistic regression with gradient descent in C."], "stdio.h math.h",
+            ["Start with weight and bias 0.", "Predict each point with the sigmoid of wx + b.", "Add up error times input for the gradient.", "Move the weight and the bias against it and repeat."], code,
+            f"The model fits a straight line to the log-odds and bends it into probabilities with the sigmoid. The border where the probability is 0.5 lies at -b / w = {-b / w:.3f}. {ok} of {n} points are on the correct side. " + ("The labels overlap, so no border can get all of them right, and the curve stays gentle." if ok < n else "The two groups are cleanly separated, so the weight would keep growing slowly with more epochs. A small penalty on large weights stops that."), "", "".join(f"x = {x}: {p:.3f} (is {y})\n" for x, p, y in zip(xs, ps, ys)) + f"w {w:.3f}, b {b:.3f}, border {-b / w:.3f}, {ok} of {n} correct\n")
+
+
+def dl_decay(R):
+    xs = sorted(R.sample(range(1, 9), R.randint(4, 6)))
+    a, c = R.choice([2, 3, -2, 1.5]), R.choice([0.1, 0.5, 1, 2])
+    ys = [a * x + R.randint(-2, 2) for x in xs]
+    n, lr, ep = len(xs), 0.01, R.choice([200, 500, 1000])
+    res = []
+    for d in (0, c):
+        w = 0.0
+        for _ in range(ep):
+            g = 0.0
+            for x, y in zip(xs, ys):
+                g += (w * x - y) * x
+            w -= lr * (g / n + d * w)
+        e = 0.0
+        for x, y in zip(xs, ys):
+            e += (w * x - y) * (w * x - y)
+        res.append((w, e / n))
+    if _tie([v for r in res for v in r], 4) or res[0][1] < 1e-3:
+        return None
+    code = _put(r"""#define N @n@
+
+int main(void) {
+    const double x[N] = {@x@}, y[N] = {@y@};
+    const double decay[2] = {0, @c@};
+    for (int k = 0; k < 2; k++) {
+        double w = 0, error = 0;
+        for (int epoch = 0; epoch < @ep@; epoch++) {
+            double g = 0;
+            for (int i = 0; i < N; i++) {
+                g += (w * x[i] - y[i]) * x[i];
+            }
+            w -= 0.01 * (g / N + decay[k] * w);     /* the second part pulls w toward 0 */
+        }
+        for (int i = 0; i < N; i++) {
+            error += (w * x[i] - y[i]) * (w * x[i] - y[i]);
+        }
+        printf("decay %g: w %.4f, error %.4f\n", decay[k], w, error / N);
+    }
+    return 0;
+}
+""", n=n, x=_js(xs), y=_js([f"{v:g}" for v in ys]), c=c, ep=ep)
+    return ([f"Fit y = wx to the points {', '.join(f'({x}, {y:g})' for x, y in zip(xs, ys))} by gradient descent, once without and once with a weight decay of {c} ({ep} epochs, rate 0.01).", f"Show how a weight decay of {c} changes the weight fitted to {', '.join(f'({x}, {y:g})' for x, y in zip(xs, ys))}.", "Train with weight decay in C."], "stdio.h",
+            ["Compute the gradient of the squared error.", "Add the decay factor times the weight.", "Move the weight against this sum.", "Compare the weight and the error with and without decay."], code,
+            f"Weight decay adds a small pull toward 0 in every step, so a weight only stays large if the data really asks for it. Here it moves the weight from {res[0][0]:.4f} to {res[1][0]:.4f}. The error on these points rises from {res[0][1]:.4f} to {res[1][1]:.4f}, which is the price. The gain appears on new data: a network with smaller weights reacts less to noise and overfits less.", "", "".join(f"decay {d:g}: w {w:.4f}, error {e:.4f}\n" for d, (w, e) in zip((0, c), res)))
+
+
+def dl_stop(R):
+    wait, n = R.choice([2, 3]), R.randint(8, 11)
+    low = R.randint(3, n - 4)
+    v = [round(max(0.2, 1.0 - 0.12 * i) + R.choice([0, 0.01, 0.02]) if i <= low else max(0.2, 1.0 - 0.12 * low) + 0.03 * (i - low) + R.choice([0, 0.01, 0.02, -0.02]), 2) for i in range(n)]
+    best, at, bad, out, stop = 9.0, -1, 0, "", None
+    for i, x in enumerate(v):
+        if x < best:
+            best, at, bad = x, i, 0
+            out += f"epoch {i}: {x:.2f} saved\n"
+        else:
+            bad += 1
+            out += f"epoch {i}: {x:.2f}\n"
+            if bad == wait:
+                stop = i
+                break
+    if stop is None:
+        return None
+    code = _put(r"""#define PATIENCE @w@
+
+int main(void) {
+    const double loss[] = {@v@};    /* on data not used for training */
+    double best = 1e9;
+    int at = -1, bad = 0;
+    for (int epoch = 0; epoch < (int)(sizeof loss / sizeof loss[0]); epoch++) {
+        if (loss[epoch] < best) {
+            best = loss[epoch];
+            at = epoch;
+            bad = 0;
+            printf("epoch %d: %.2f saved\n", epoch, best);      /* here the weights would be stored */
+            continue;
+        }
+        printf("epoch %d: %.2f\n", epoch, loss[epoch]);
+        if (++bad == PATIENCE) {
+            break;
+        }
+    }
+    printf("use epoch %d with loss %.2f\n", at, best);
+    return 0;
+}
+""", w=wait, v=_js(v))
+    return ([f"Stop the training early if the validation loss does not improve for {wait} epochs. Losses: {_js(v)}", f"Apply early stopping with a patience of {wait} to the losses {_js(v)}.", "Write early stopping for a training loop in C."], "stdio.h",
+            ["Remember the best loss and its epoch.", "Reset the counter after an improvement.", f"Stop after {wait} epochs in a row without one.", "Go back to the saved weights."], code,
+            f"The loss on unseen data falls as long as the model learns something general. When it rises again, the model starts to memorize its training examples. The best value is {best:.2f} in epoch {at}, and the loop ends at epoch {stop} after {wait} epochs without progress. Waiting a little matters, because the loss is noisy and one bad epoch means nothing.", "", out + f"use epoch {at} with loss {best:.2f}\n")
+
+
+def dl_quant(R):
+    n = R.randint(3, 5)
+    w = [round(R.uniform(-1, 1), 2) for _ in range(n)]
+    x = [round(R.uniform(0, 2), 1) for _ in range(n)]
+    mw, mx = max(map(abs, w)), max(map(abs, x))
+    if mw < 0.2 or mx < 0.3:
+        return None
+    sw, sx = mw / 127, mx / 127
+    if any(abs(abs(v / s) % 1 - 0.5) < 1e-6 for v, s in [(a, sw) for a in w] + [(b, sx) for b in x]):
+        return None
+    rnd = lambda v: int(math.floor(abs(v) + 0.5)) * (1 if v >= 0 else -1)
+    qw, qx = [rnd(a / sw) for a in w], [rnd(b / sx) for b in x]
+    acc = sum(a * b for a, b in zip(qw, qx))
+    f = sum(a * b for a, b in zip(w, x))
+    q = acc * sw * sx
+    if _tie([f, q], 4) or abs(f) < 0.001 or abs(q) < 0.001:
+        return None
+    code = _put(r'''#define N @n@
+
+double quantize(const double *in, int8_t *out) {    /* returns the size of one step */
+    double top = 0;
+    for (int i = 0; i < N; i++) {
+        top = fabs(in[i]) > top ? fabs(in[i]) : top;
+    }
+    double step = top / 127;
+    for (int i = 0; i < N; i++) {
+        out[i] = (int8_t)lround(in[i] / step);
+    }
+    return step;
+}
+
+int main(void) {
+    const double w[N] = {@w@}, x[N] = {@x@};
+    int8_t qw[N], qx[N];
+    double sw = quantize(w, qw), sx = quantize(x, qx), exact = 0;
+    int32_t sum = 0;                                /* products of two bytes need more room */
+    for (int i = 0; i < N; i++) {
+        exact += w[i] * x[i];
+        sum += qw[i] * qx[i];
+        printf("%d * %d\n", qw[i], qx[i]);
+    }
+    printf("exact %.4f, with 8 bits %.4f\n", exact, sum * sw * sx);
+    return 0;
+}
+''', n=n, w=_js(w), x=_js(x))
+    return ([f"Compute the weighted sum of the inputs {_js(x)} and weights {_js(w)} with 8-bit integers and compare it with the exact result.", f"Quantize the weights {_js(w)} and inputs {_js(x)} of a neuron to int8.", "Run a neuron with 8-bit quantized weights in C."], "stdio.h stdint.h math.h",
+            ["Find the largest size of the weights and of the inputs.", "Map it to 127 and round the others to whole steps.", "Multiply and add as integers.", "Scale the sum back once."], code,
+            f"Each weight takes one byte instead of four or eight, and small processors multiply integers much faster. The largest weight {mw} becomes 127, so one step is {sw:.5f}. The integer sum is {acc}, and scaling it back gives {q:.4f} instead of {f:.4f}. Rounding causes this small error, which a trained network usually tolerates. The sum needs 32 bits, because the products do not fit into a byte.", "", "".join(f"{a} * {b}\n" for a, b in zip(qw, qx)) + f"exact {f:.4f}, with 8 bits {q:.4f}\n")
+
+
+def dl_params(R):
+    conv = R.random() < 0.5
+    if conv:
+        size, ch = R.choice([28, 32, 16, 64]), R.choice([1, 3])
+        lay = [(R.choice([8, 16, 32]), R.choice([3, 5])) for _ in range(R.randint(2, 3))]
+        cls = R.choice([2, 5, 10])
+        out, tot, s, c = "", 0, size, ch
+        for i, (o, k) in enumerate(lay):
+            p = (k * k * c + 1) * o
+            s = (s - k + 1) // 2
+            if s < 1:
+                return None
+            tot += p
+            c = o
+            out += f"layer {i + 1}: {c} x {s} x {s}, {p} parameters\n"
+        p = (c * s * s + 1) * cls
+        out += f"output: {cls} classes, {p} parameters\ntotal {tot + p}\n"
+        code = _put(r'''int main(void) {
+    const int layer[][2] = {@l@};      /* channels and kernel size */
+    int size = @size@, channels = @ch@;
+    long total = 0;
+    for (int i = 0; i < (int)(sizeof layer / sizeof layer[0]); i++) {
+        int out = layer[i][0], k = layer[i][1];
+        long p = (long)(k * k * channels + 1) * out;    /* + 1 for the bias */
+        size = (size - k + 1) / 2;                  /* no padding, then 2 x 2 pooling */
+        channels = out;
+        total += p;
+        printf("layer %d: %d x %d x %d, %ld parameters\n", i + 1, channels, size, size, p);
+    }
+    long p = ((long)channels * size * size + 1) * @cls@;
+    printf("output: @cls@ classes, %ld parameters\ntotal %ld\n", p, total + p);
+    return 0;
+}
+''', l=", ".join("{" + _js(x) + "}" for x in lay), size=size, ch=ch, cls=cls)
+        d = ", ".join(f"{o} channels with {k} x {k} kernels" for o, k in lay)
+        o, k = lay[0]
+        return ([f"Print the output size and the parameters of each layer of a network for {ch} x {size} x {size} images: {d}, each followed by 2 x 2 pooling, then {cls} classes.", f"How many parameters does a convolutional network with {d} and {cls} classes have for {size} x {size} images with {ch} channel{'s' if ch > 1 else ''}?", "Count the parameters of a convolutional network in C."], "stdio.h",
+                ["Multiply kernel area by input channels and add 1 for the bias.", "Multiply by the number of output channels.", "Shrink the image by the kernel and halve it by pooling.", "Add the final layer."], code,
+                f"The first layer has ({k} * {k} * {ch} + 1) * {o} = {(k * k * ch + 1) * o} parameters, independent of the image size. The last layer connects every remaining value with every class, so it takes {p} of {tot + p}. Checking the sizes on paper or in a small program finds shape errors before the training starts.", "", out)
+    n = [R.choice([4, 8, 10, 20, 64, 100])] + [R.choice([8, 16, 32, 64]) for _ in range(R.randint(1, 3))] + [R.choice([1, 3, 10])]
+    p = [(a + 1) * b for a, b in zip(n, n[1:])]
+    code = _put(r'''int main(void) {
+    const int size[] = {@n@};
+    long total = 0;
+    for (int i = 0; i + 1 < (int)(sizeof size / sizeof size[0]); i++) {
+        long p = (size[i] + 1L) * size[i + 1];      /* one weight per input and a bias */
+        printf("%d -> %d: %ld\n", size[i], size[i + 1], p);
+        total += p;
+    }
+    printf("total %ld, %ld bytes as float\n", total, total * 4);
+    return 0;
+}
+''', n=_js(n))
+    return ([f"Count the parameters of a fully connected network with the layer sizes {_js(n)}.", f"How many weights and biases does a network with the layers {' - '.join(map(str, n))} have, and how much memory do they need?", "Count the parameters of a neural network in C."], "stdio.h",
+            ["Take each pair of neighboring layers.", "Multiply inputs plus one by the outputs.", "Add everything up and multiply by 4 bytes."], code,
+            f"Every neuron has one weight per input and one bias, so the first layer has ({n[0]} + 1) * {n[1]} = {p[0]} parameters. All layers together have {sum(p)}, which takes {4 * sum(p)} bytes as 32-bit numbers. Training needs a multiple of that, because gradients and the averages of the optimizer have the same size.", "", "".join(f"{a} -> {b}: {c}\n" for a, b, c in zip(n, n[1:], p)) + f"total {sum(p)}, {4 * sum(p)} bytes as float\n")
+
+
+def dl_schedule(R):
+    warm, tot, top = R.choice([2, 5, 10]), R.choice([20, 40, 50, 100]), R.choice([0.1, 0.01, 0.001])
+    st = sorted({1, warm, (warm + tot) // 2, tot, R.randint(warm, tot)})
+    f = lambda t: top * t / warm if t < warm else 0.5 * top * (1 + math.cos(math.pi * (t - warm) / (tot - warm)))
+    v = [f(t) for t in st]
+    v = [0.0 if x < 1e-15 else x for x in v]
+    if _tie(v, 6) or any(0 < x < 1e-6 for x in v):
+        return None
+    code = _put(r'''double rate(int step) {
+    const double top = @top@;
+    if (step < @w@) {
+        return top * step / @w@;                      /* warm up in a straight line */
+    }
+    return 0.5 * top * (1 + cos(acos(-1) * (step - @w@) / (@t@ - @w@)));    /* then fall along a cosine */
+}
+
+int main(void) {
+    const int steps[] = {@st@};
+    for (int i = 0; i < (int)(sizeof steps / sizeof steps[0]); i++) {
+        printf("step %d: %.6f\n", steps[i], rate(steps[i]));
+    }
+    return 0;
+}
+''', top=top, w=warm, t=tot, st=_js(st))
+    return ([f"Print the learning rate at the steps {_js(st)} for {warm} warmup steps, a peak of {top} and a cosine decay until step {tot}.", f"Write a learning rate schedule: warm up to {top} in {warm} steps, then cosine decay to 0 at step {tot}.", "Write a learning rate schedule with warmup in C."], "stdio.h math.h",
+            [f"Rise in a straight line for {warm} steps.", "Then follow half a cosine wave down to 0.", "Print the rate at the chosen steps."], code,
+            f"At the start the weights are random and the gradients unreliable, so small steps are safer. The peak of {top} is reached at step {warm}. After that the rate falls slowly at first, faster in the middle and slowly again near the end, and it is half the peak halfway at step {(warm + tot) / 2:g}. Small steps at the end let the weights settle.", "", "".join(f"step {t}: {x:.6f}\n" for t, x in zip(st, v)))
+
+
+DEEP_KINDS = [(dl_backprop, 8), (dl_gates, 4), (dl_conv, 7), (dl_attention, 6), (dl_layernorm, 5), (dl_rnn, 5), (dl_xent, 6), (dl_optim, 6), (dl_activation, 5), (dl_logit, 3), (dl_logreg, 5), (dl_decay, 4), (dl_stop, 3), (dl_quant, 5), (dl_params, 5), (dl_schedule, 3)]
+
+DEEP_QA = [   # (wordings, the last one kept for the test; answer; entries for ask_wordings())
+    (["What is deep learning?", "What makes a neural network deep?", "How does deep learning differ from other machine learning?"],
+     "Deep learning uses neural networks with several layers. Each layer turns its input into a slightly more useful form, so the network finds good features by itself instead of getting them from a programmer. It needs many examples and a lot of computing. For small tables of data, simpler methods are often just as good.",
+     "@N deep learning // a hidden layer @D deep learning ~ machine learning @V write a neural network in C"),
+    (["How does backpropagation work?", "How does a network know which weight to change?", "Which rule of calculus does backpropagation use?"],
+     "Backpropagation computes how much each weight contributed to the error. A forward pass gives the output, and the error is passed back layer by layer with the chain rule. The gradient of a weight is the error of its neuron times the value that came in through it. Each weight then moves a small step against its gradient.",
+     "@N backpropagation // the chain rule in a neural network @D a forward pass ~ a backward pass @V write backpropagation in C"),
+    (["Why can one neuron not learn XOR?", "What does a hidden layer add?", "Which logic gate needs a hidden layer?"],
+     "One neuron separates its inputs with a single straight line. For XOR the ones lie on one diagonal and the zeros on the other, so no line works. A hidden layer with a curved activation gives the output neuron new values to work with, in which the two groups can be separated. Without the activation, several layers would act like one.",
+     "@N the XOR problem @V train a network on XOR in C"),
+    (["What is a convolution layer?", "Why do convolutional networks need fewer parameters?", "What does a feature map show?"],
+     "A convolution layer slides a small grid of weights over the input and computes a weighted sum at each place. The same weights are used everywhere, so a 3 x 3 kernel has 9 weights and a bias, whatever the image size. The result, the feature map, shows where the pattern of the kernel occurs. During training the network learns the kernels.",
+     "@N a convolution layer // a feature map @D a convolution layer ~ a fully connected layer @V write a convolution layer in C"),
+    (["What is max pooling?", "Why are feature maps made smaller?", "What does a pooling layer do?"],
+     "Max pooling keeps the largest value of each small block, for example 2 x 2. The map gets half as wide and high, so later layers have less work. The strongest answer survives, and a small shift of the pattern hardly changes the result. Average pooling takes the mean instead. Pooling has no weights to learn.",
+     "@N max pooling // average pooling @D max pooling ~ average pooling @V write max pooling in C"),
+    (["What is attention in a neural network?", "What are queries, keys and values?", "How does a transformer decide which words matter?"],
+     "Attention lets every token gather information from others. Each token has a query, a key and a value. The dot product of its query with all keys tells which tokens fit, softmax turns these scores into weights, and the output is the weighted average of the values. Language models hide later tokens, so that they cannot see what they must predict.",
+     "@N self-attention // causal attention // the attention mechanism @D self-attention ~ a recurrent network @V write self-attention in C"),
+    (["What is the difference between ReLU, tanh and sigmoid?", "Which activation function should I use?", "Why is ReLU so popular?"],
+     "ReLU returns 0 for negative inputs and the input itself otherwise, tanh squeezes values into -1 to 1, and the sigmoid into 0 to 1. ReLU is fast, and its slope of 1 does not weaken the gradient, so it is the usual choice for hidden layers. The slopes of tanh and sigmoid fade for large inputs. The sigmoid fits yes or no outputs.",
+     "@N ReLU // tanh // the sigmoid function // an activation function @D ReLU ~ tanh // tanh ~ the sigmoid @V write ReLU and its derivative in C"),
+    (["What is a logit?", "How are logit and sigmoid related?", "What are log-odds?"],
+     "The logit of a probability p is log(p / (1 - p)), the logarithm of the odds. It is 0 for p = 0.5 and can take any value, so a linear model can predict it. The sigmoid is the way back from a logit to a probability. The raw scores that enter a softmax are also called logits.",
+     "@N a logit // the logit function @D the logit ~ the sigmoid @V compute a logit in C"),
+    (["What is logistic regression?", "How is logistic regression trained?", "Which method predicts a probability with a straight line?"],
+     "Logistic regression predicts the probability of a yes or no answer. It computes a weighted sum of the inputs plus a bias and passes it through the sigmoid. Training uses gradient descent on the cross-entropy, and the gradient is simply error times input. It is the same as a network with a single sigmoid neuron.",
+     "@N logistic regression @D linear regression ~ logistic regression @V train a logistic regression in C"),
+    (["What does Adam do differently from gradient descent?", "Which optimizer should I use?", "How does Adam scale its steps?"],
+     "Plain gradient descent uses the same learning rate for every weight. Adam keeps two running averages per weight, one of the gradient and one of its square, and divides the first by the root of the second. Weights with small gradients still move, and steep ones do not overshoot as easily. It is a good first choice, but it needs more memory.",
+     "@N the Adam optimizer // Adam // an optimizer @D Adam ~ gradient descent // Adam ~ momentum @V write the Adam optimizer in C"),
+    (["What is momentum in training?", "Why does momentum speed up gradient descent?", "What does the factor 0.9 mean in momentum?"],
+     "Momentum keeps a running sum of past gradients and moves along it. Steps in a steady direction add up, while changes back and forth cancel out, so narrow valleys are crossed faster. A factor of 0.9 keeps 90% of the last direction, which makes the steady speed up to ten times larger.",
+     "@N momentum in gradient descent @V write gradient descent with momentum in C"),
+    (["What is cross-entropy loss?", "Why use cross-entropy instead of squared error?", "What does a loss of 0 mean?"],
+     "Cross-entropy is minus the logarithm of the probability that the model gave to the correct class. It is 0 for a sure and correct answer and grows without limit for a sure but wrong one. Together with softmax, its gradient is simply probability minus target, so wrong answers are corrected strongly. Squared error learns slowly in that case.",
+     "@N cross-entropy @D cross-entropy ~ mean squared error @V compute the cross-entropy loss in C"),
+    (["What is the difference between batch and layer normalization?", "Why normalize inside a network?", "Which normalization do language models use?"],
+     "Both shift and scale values to mean 0 and variance 1, which keeps training stable. Batch normalization does it for each feature across the examples of a batch, so it needs running averages for later use. Layer normalization does it for each example across its features and works with any batch size, so language models use it.",
+     "@N batch normalization // layer normalization @D batch normalization ~ layer normalization @V write layer normalization in C"),
+    (["What is dropout?", "How does dropout prevent overfitting?", "Is dropout used when the network makes predictions?"],
+     "Dropout sets random neuron outputs to 0 during training, for example 20% of them. The network cannot rely on single neurons, so it learns more robust patterns and overfits less. The remaining outputs are scaled up to keep the average the same. For predictions, dropout is switched off.",
+     "@N dropout // overfitting"),
+    (["What is a recurrent neural network?", "How does a network remember earlier inputs?", "Why do gated units remember longer?"],
+     "A recurrent network reads a sequence step by step and keeps a state. Each new state is computed from the current input and the last state, with the same weights at every step. In a simple version, old information fades quickly. Gated units learn when to keep and when to replace the state, so they remember much longer.",
+     "@N a recurrent neural network // a gated recurrent unit @D a simple recurrent network ~ a gated recurrent unit @V write a recurrent network step in C"),
+    (["What is quantization of a neural network?", "Why run a network with 8-bit integers?", "How much accuracy does quantization cost?"],
+     "Quantization stores weights as small integers and a scale factor, for example 8 bits instead of 32. The model needs a quarter of the memory, and small processors compute integers faster. Each value is rounded to the nearest step, which adds a small error. Most trained networks lose little accuracy, but it should always be measured.",
+     "@N network quantization @D 8-bit integers ~ 32-bit floats in a network @V run a quantized neural network in C"),
+    (["What is a learning rate schedule?", "Why warm up the learning rate?", "Should the learning rate change during training?"],
+     "A schedule changes the learning rate over time. Warmup starts with small steps, because the first gradients come from random weights and are unreliable. After the peak, the rate is lowered, often along a cosine curve, so that the weights can settle. A rate that is too high makes the loss jump, and one that is too low wastes time.",
+     "@N a learning rate schedule // learning rate warmup @V write a learning rate schedule in C"),
+]
+
+
+def make_deep(seed, tests, taken):
+    """Deep learning and its optimization: (documents, test items, checks to run)."""
+    return make_area(seed, 471, "deep", DEEP_KINDS, DEEP_QA, 3200, 110, 18, tests, taken)
+
+
+# ----------------------------------------------------------------------------- generative AI in small, understandable programs
+# Written for this dataset. All words, scores, facts and prices are invented; no product, model or company is named.
+_GEN_WORDS = ["moon", "river", "stone", "cloud", "lamp", "bird", "tree", "boat", "light", "song"]
+
+
+def _gnear(vals, d):
+    return any(abs(abs(v) * 10 ** d % 1 - 0.5) < 1e-5 for v in vals)
+
+
+def _gq(xs):
+    return ", ".join(f'"{x}"' for x in xs)
+
+
+def _lcg(s):
+    return (s * 1664525 + 1013904223) & 0xFFFFFFFF
+
+
+def ga_temperature(R):
+    n = R.randint(3, 5)
+    w = R.sample(_GEN_WORDS, n)
+    z = [round(R.uniform(-1, 4), 1) for _ in w]
+    if len(set(z)) < n:
+        return None
+    T = sorted(R.sample([0.2, 0.5, 0.7, 1.0, 1.5, 2.0], 2))
+    P = []
+    for t in T:
+        e = [math.exp((v - max(z)) / t) for v in z]
+        s = 0.0
+        for v in e:
+            s += v
+        P.append([v / s for v in e])
+    if _gnear(sum(P, []), 3):
+        return None
+    b = max(range(n), key=lambda i: z[i])
+    code = _put(r'''#define N @n@
+
+int main(void) {
+    static const char *word[N] = {@w@};
+    const double score[N] = {@z@}, temperature[2] = {@T@};
+    double top = score[0];
+    for (int i = 1; i < N; i++) {
+        top = score[i] > top ? score[i] : top;
+    }
+    for (int k = 0; k < 2; k++) {
+        double p[N], sum = 0;
+        for (int i = 0; i < N; i++) {
+            p[i] = exp((score[i] - top) / temperature[k]);
+            sum += p[i];
+        }
+        printf("temperature %.1f:", temperature[k]);
+        for (int i = 0; i < N; i++) {
+            printf(" %s %.3f", word[i], p[i] / sum);
+        }
+        printf("\n");
+    }
+    return 0;
+}
+''', n=n, w=_gq(w), z=_js(z), T=_js(T))
+    lst = ", ".join(f"{a} {b}" for a, b in zip(w, z))
+    return ([f"Show how the temperatures {T[0]} and {T[1]} change the next-word probabilities for the scores {lst}.", f"Turn the word scores {lst} into probabilities at two temperatures, {T[0]} and {T[1]}.", "Apply a sampling temperature to word scores in C."], "stdio.h math.h",
+            ["Divide every score by the temperature.", "Apply the exponential function.", "Divide by the sum to get probabilities.", "Compare both temperatures."], code,
+            f'The temperature decides how bold a text generator is. At {T[0]} the best word "{w[b]}" gets {P[0][b]:.3f}, and at {T[1]} only {P[1][b]:.3f}, so other words get a better chance. Low values give safe and repetitive text, high values surprising and sometimes senseless text. The order of the words never changes, only the distance between them.', "", "".join(f"temperature {t:.1f}:" + "".join(f" {a} {q:.3f}" for a, q in zip(w, p)) + "\n" for t, p in zip(T, P)))
+
+
+def ga_topk(R):
+    n = R.randint(5, 7)
+    w = R.sample(_GEN_WORDS, n)
+    c = sorted(R.sample(range(2, 60), n), reverse=True)
+    tot = sum(c)
+    nucleus = R.random() < 0.5
+    if nucleus:
+        lim = R.choice([50, 70, 80, 90])
+        k, run = 0, 0
+        while run * 100 < lim * tot:
+            run += c[k]
+            k += 1
+    else:
+        k = R.randint(2, n - 1)
+        run = sum(c[:k])
+    if k == n or k < 2:
+        return None
+    seed, m = R.randint(1, 9999), R.randint(5, 8)
+    s, out = seed, []
+    for _ in range(m):
+        s = _lcg(s)
+        r, i = (s >> 16) % run, 0
+        while r >= c[i]:
+            r -= c[i]
+            i += 1
+        out.append(w[i])
+    cut = f"    while (sum * 100 < {lim} * total) {{              /* the smallest group that reaches {lim}% */\n        sum += weight[keep++];\n    }}" if nucleus else f"    for (; keep < {k}; keep++) {{\n        sum += weight[keep];\n    }}"
+    code = _put(r'''#define N @n@
+
+int main(void) {
+    static const char *word[N] = {@w@};
+    const unsigned weight[N] = {@c@};               /* sorted, most likely word first */
+    unsigned total = 0, sum = 0;
+    int keep = 0;
+    for (int i = 0; i < N; i++) {
+        total += weight[i];
+    }
+@cut@
+    printf("%d of %d words stay, %u of %u\n", keep, N, sum, total);
+    uint32_t state = @seed@;
+    for (int k = 0; k < @m@; k++) {
+        state = state * 1664525u + 1013904223u;
+        unsigned r = (state >> 16) % sum;
+        int i = 0;
+        while (r >= weight[i]) {                    /* walk until the random point is reached */
+            r -= weight[i++];
+        }
+        printf("%s%s", word[i], k < @m@ - 1 ? " " : "\n");
+    }
+    return 0;
+}
+''', n=n, w=_gq(w), c=_js(c), cut=cut, seed=seed, m=m).replace("(sum * 100 <", "(sum * 100u <") if nucleus else _put(r'''#define N @n@
+
+int main(void) {
+    static const char *word[N] = {@w@};
+    const unsigned weight[N] = {@c@};               /* sorted, most likely word first */
+    unsigned total = 0, sum = 0;
+    int keep = 0;
+    for (int i = 0; i < N; i++) {
+        total += weight[i];
+    }
+@cut@
+    printf("%d of %d words stay, %u of %u\n", keep, N, sum, total);
+    uint32_t state = @seed@;
+    for (int k = 0; k < @m@; k++) {
+        state = state * 1664525u + 1013904223u;
+        unsigned r = (state >> 16) % sum;
+        int i = 0;
+        while (r >= weight[i]) {                    /* walk until the random point is reached */
+            r -= weight[i++];
+        }
+        printf("%s%s", word[i], k < @m@ - 1 ? " " : "\n");
+    }
+    return 0;
+}
+''', n=n, w=_gq(w), c=_js(c), cut=cut, seed=seed, m=m)
+    lst = ", ".join(f"{a} {b}" for a, b in zip(w, c))
+    how = f"the most likely words that together reach {lim}%" if nucleus else f"the {k} most likely words"
+    return ([f"Sample {m} words, but only from {how}. Weights: {lst}. Seed {seed}.", f"Draw {m} next words with {'top-p sampling (p = ' + str(lim / 100) + ')' if nucleus else 'top-k sampling (k = ' + str(k) + ')'} from the weights {lst}, seed {seed}.", f"Write {'top-p' if nucleus else 'top-k'} sampling in C."], "stdio.h stdint.h",
+            ["Sort the words by weight, here already done.", f"Keep {how}.", "Draw a random number below the sum of their weights.", "Walk through the words until it is used up."], code,
+            f"Always taking the best word makes text dull, and drawing from all words sometimes picks nonsense. Cutting off the unlikely tail avoids both. Here {k} of {n} words stay, with {run} of {tot} parts of the total weight. " + (f"The number of words adapts to the situation: if one word is very likely, few remain, and if many are equally good, more remain." if nucleus else "The number of words is fixed, which is simple, but it may keep bad words when only one fits, or drop good ones when many do.") + " The same seed always gives the same words, which helps when testing.", "", f"{k} of {n} words stay, {run} of {tot}\n{' '.join(out)}\n")
+
+
+def ga_beam(R):
+    n, L, B = 4, 3, 2
+    w = R.sample(_GEN_WORDS, n)
+    P = []
+    for _ in range(n + 1):
+        c = [R.randint(1, 8) for _ in range(n)]
+        s = sum(c)
+        P.append([v * 100 // s for v in c])
+        P[-1][0] += 100 - sum(P[-1])
+    cur, g, gp = n, [], 1
+    for _ in range(L):
+        i = max(range(n), key=lambda j: P[cur][j])
+        gp *= P[cur][i]
+        g.append(i)
+        cur = i
+    beams = [([], 1)]
+    for _ in range(L):
+        c = []
+        for seq, p in beams:
+            for j in range(n):
+                c.append((seq + [j], p * P[seq[-1] if seq else n][j]))
+        c.sort(key=lambda t: -t[1])
+        if len({p for _, p in c[:B + 1]}) < B + 1:
+            return None
+        beams = c[:B]
+    b, bp = beams[0]
+    if any(sorted(r)[-1] == sorted(r)[-2] for r in P):
+        return None
+    if bp <= gp and R.random() < 0.7:
+        return None
+    if any(v * 10 ** 4 % 100 ** L == 100 ** L // 2 for v in (gp, bp)):      # exactly halfway at 4 decimals
+        return None
+    code = _put(r'''#define WORDS @n@
+#define LENGTH @L@
+#define BEAM @B@
+
+static const char *word[WORDS] = {@w@};
+static const int percent[WORDS + 1][WORDS] = {      /* chance of the next word; the last row is the start */
+@rows@
+};
+
+typedef struct {
+    int seq[LENGTH];
+    double p;
+} Text;
+
+void show(const char *name, Text t) {
+    printf("%s:", name);
+    for (int i = 0; i < LENGTH; i++) {
+        printf(" %s", word[t.seq[i]]);
+    }
+    printf(", probability %.4f\n", t.p);
+}
+
+Text search(int width) {
+    Text beam[BEAM] = {{{0}, 1}};
+    int used = 1;
+    for (int step = 0; step < LENGTH; step++) {
+        Text next[BEAM] = {{{0}, 0}};
+        int found = 0;
+        for (int b = 0; b < used; b++) {
+            const int *row = percent[step > 0 ? beam[b].seq[step - 1] : WORDS];
+            for (int w = 0; w < WORDS; w++) {
+                Text t = beam[b];
+                t.seq[step] = w;
+                t.p *= row[w] / 100.0;
+                int at = found < width ? found++ : width;
+                for (; at > 0 && next[at - 1].p < t.p; at--) {      /* insert, best text first */
+                    if (at < width) {
+                        next[at] = next[at - 1];
+                    }
+                }
+                if (at < width) {
+                    next[at] = t;
+                }
+            }
+        }
+        memcpy(beam, next, sizeof beam);
+        used = found;
+    }
+    return beam[0];
+}
+
+int main(void) {
+    show("greedy", search(1));
+    show("beam", search(BEAM));
+    return 0;
+}
+''', n=n, L=L, B=B, w=_gq(w), rows=_grid(P, 4))
+    lst = "; ".join(f"{'start' if i == n else w[i]}: {_js(P[i], ' ')}" for i in [n] + list(range(n)))
+    return ([f"Generate {L} words with greedy search and with a beam of {B} for the next-word percentages {lst} (words {', '.join(w)}).", f"Compare greedy decoding and beam search for the words {', '.join(w)} with these next-word percentages: {lst}.", "Write beam search for text generation in C."], "stdio.h string.h",
+            [f"Keep the {B} best beginnings instead of one.", "Extend each with every word and multiply the probabilities.", "Sort in the new texts and keep the best.", "Compare with a beam of width 1."], code,
+            f"Greedy search takes the most likely word at each step and reaches {gp / 100 ** L:.4f}. " + (f"The beam also keeps the second best beginning and finds a text with {bp / 100 ** L:.4f}, which is better, because a slightly worse first word can lead to much better ones later. " if bp > gp else "The beam keeps a second beginning as well, but here it leads to the same text, so greedy search was already right. ") + "A wider beam costs more time and still does not guarantee the best text. For stories or chat, random sampling usually sounds more natural.", "",
+            f"greedy: {' '.join(w[i] for i in g)}, probability {gp / 100 ** L:.4f}\nbeam: {' '.join(w[i] for i in b)}, probability {bp / 100 ** L:.4f}\n")
+
+
+def ga_names(R):
+    pool = ["lumo", "lorin", "nilo", "rolun", "milor", "norim", "olumi", "rilon", "morul", "linor", "numil", "ronil", "lomir", "unilo", "irumo"]
+    src = R.sample(pool, R.randint(4, 6))
+    t = " " + " ".join(src) + " "
+    seed, k = R.randint(1, 9999), R.randint(3, 5)
+    s, out = seed, []
+    for _ in range(k):
+        cur, name = " ", ""
+        while len(name) < 8:
+            f = [t[i + 1] for i in range(len(t) - 1) if t[i] == cur]
+            s = _lcg(s)
+            cur = f[(s >> 16) % len(f)]
+            if cur == " ":
+                break
+            name += cur
+        out.append(name)
+    if min(map(len, out)) < 2:
+        return None
+    code = _put(r'''int main(void) {
+    const char *text = "@t@";
+    uint32_t state = @seed@;
+    for (int n = 0; n < @k@; n++) {
+        char now = ' ';                             /* a space marks the start and the end */
+        for (int len = 0; len < 8; len++) {
+            char next[128];
+            int found = 0;
+            for (const char *p = text; p[1] != '\0'; p++) {
+                if (*p == now) {
+                    next[found++] = p[1];           /* everything that ever followed this letter */
+                }
+            }
+            state = state * 1664525u + 1013904223u;
+            now = next[(state >> 16) % found];
+            if (now == ' ') {
+                break;
+            }
+            putchar(now);
+        }
+        putchar('\n');
+    }
+    return 0;
+}
+''', t=t, seed=seed, k=k)
+    new = [x for x in out if x not in src]
+    return ([f"Generate {k} new made-up names that sound like {', '.join(src)} (seed {seed}).", f"Learn which letter follows which in {', '.join(src)} and invent {k} names with seed {seed}.", "Write a random name generator that learns from examples in C."], "stdio.h stdint.h",
+            ["Join the examples with spaces between them.", "Collect all letters that followed the current one.", "Pick one of them at random.", "End the name at a space or after 8 letters."], code,
+            f"The program never stores whole names, only which letter follows which. Followers that occur often are in the list several times, so they are drawn more often. {len(new)} of the {k} names are not among the examples. This is generative AI at its smallest: learn the patterns of some data, then draw new samples from them. Looking back two or three letters instead of one would make the names more similar to the examples.", "", "\n".join(out) + "\n")
+
+
+def ga_gauss(R):
+    x = [R.randint(20, 60) for _ in range(R.randint(5, 8))]
+    n = len(x)
+    m = sum(x) / n
+    v = 0.0
+    for a in x:
+        v += (a - m) * (a - m) / n
+    sd = math.sqrt(v)
+    if sd < 2:
+        return None
+    seed, k = R.randint(1, 9999), R.randint(3, 5)
+    s, out = seed, []
+    for _ in range(k):
+        s = _lcg(s)
+        a = ((s >> 16) + 1) / 65537.0
+        s = _lcg(s)
+        b = ((s >> 16) + 1) / 65537.0
+        out.append(m + sd * math.sqrt(-2 * math.log(a)) * math.cos(2 * math.pi * b))
+    if _gnear(out + [m, sd], 2):
+        return None
+    code = _put(r'''static uint32_t state = @seed@;
+
+double uniform(void) {                              /* between 0 and 1, never exactly 0 */
+    state = state * 1664525u + 1013904223u;
+    return ((state >> 16) + 1) / 65537.0;
+}
+
+int main(void) {
+    const double x[] = {@x@};
+    const int n = sizeof x / sizeof x[0];
+    double mean = 0, var = 0;
+    for (int i = 0; i < n; i++) {
+        mean += x[i];
+    }
+    mean /= n;
+    for (int i = 0; i < n; i++) {
+        var += (x[i] - mean) * (x[i] - mean) / n;
+    }
+    printf("mean %.2f, deviation %.2f\n", mean, sqrt(var));
+    for (int i = 0; i < @k@; i++) {
+        double a = uniform(), b = uniform();        /* two even numbers give one bell-shaped number */
+        printf("%.2f\n", mean + sqrt(var) * sqrt(-2 * log(a)) * cos(2 * acos(-1) * b));
+    }
+    return 0;
+}
+''', seed=seed, x=_js(x), k=k)
+    return ([f"Fit a normal distribution to {_js(x)} and generate {k} new values from it (seed {seed}).", f"Create {k} artificial measurements that look like {_js(x)}, seed {seed}.", "Generate new data from a fitted normal distribution in C."], "stdio.h stdint.h math.h",
+            ["Compute the mean and the deviation of the data.", "Turn two even random numbers into a bell-shaped one.", "Stretch it by the deviation and shift it by the mean."], code,
+            f"This is a generative model with only two learned numbers, the mean {m:.2f} and the deviation {sd:.2f}. Everything it creates follows from them, and the original values are no longer needed. The new values are not copies, but they come from the same range. Large generators work on the same idea, learn a distribution and draw from it, only with millions of parameters instead of two.", "", f"mean {m:.2f}, deviation {sd:.2f}\n" + "".join(f"{a:.2f}\n" for a in out))
+
+
+def ga_denoise(R):
+    c = sorted(R.sample([-6, -4, -2, 0, 2, 4, 6, 8], 2))
+    if c[1] - c[0] < 4:
+        return None
+    st = [round(R.uniform(c[0] - 4, c[1] + 4), 1) for _ in range(R.randint(2, 4))]
+    lv = [4.0, 2.0, 1.0, 0.5, 0.1]
+    out, fin = "", []
+    for x0 in st:
+        x, tr = x0, []
+        for s in lv:
+            a = -(x - c[0]) * (x - c[0]) / (2 * s * s)
+            b = -(x - c[1]) * (x - c[1]) / (2 * s * s)
+            p = 1 / (1 + math.exp(b - a)) if b - a < 700 else 0.0
+            g = p * c[0] + (1 - p) * c[1]
+            x = g + 0.5 * (x - g)
+            tr.append(x)
+        fin.append(x)
+        if _gnear(tr, 3) or any(abs(q) < 6e-4 for q in tr):
+            return None
+        out += f"{x0:g} ->" + "".join(f" {q:.3f}" for q in tr) + "\n"
+    code = _put(r'''int main(void) {
+    const double data[2] = {@c@};                  /* the only two values that occur in the data */
+    const double noise[] = {4, 2, 1, 0.5, 0.1};     /* from strong to weak */
+    const double start[] = {@st@};
+    for (int k = 0; k < (int)(sizeof start / sizeof start[0]); k++) {
+        double x = start[k];
+        printf("%g ->", x);
+        for (int i = 0; i < 5; i++) {
+            double s = 2 * noise[i] * noise[i];
+            double a = (x - data[0]) * (x - data[0]) / s, b = (x - data[1]) * (x - data[1]) / s;
+            double p = 1 / (1 + exp(a - b));        /* how likely x came from the first value */
+            double guess = p * data[0] + (1 - p) * data[1];
+            x = guess + 0.5 * (x - guess);          /* go half of the way, then guess again */
+            printf(" %.3f", x);
+        }
+        printf("\n");
+    }
+    return 0;
+}
+''', c=_js(c), st=_js(st))
+    noisy = _js(f"{v:g}" for v in st)
+    return ([f"Turn the noisy numbers {noisy} step by step into clean samples of data that only contains {c[0]} and {c[1]}.", f"Show how a generator removes noise in five steps, starting from {noisy}, for data with the values {c[0]} and {c[1]}.", "Generate samples by removing noise step by step in C."], "stdio.h math.h",
+            ["Start with a noisy number.", "Guess the clean value from the two possible ones.", "Move half of the way toward the guess.", "Repeat with less noise."], code,
+            f"A generator of this kind starts from noise and asks again and again what the clean data could be. While the noise is strong, the guess is a careful mix of both values. As it gets weaker, the guess commits to one side, so {st[0]:g} ends at {fin[0]:.3f}. Several small steps work better than one jump, because each guess corrects the last. For pictures a neural network makes the guess; here a formula is enough, because the data has only two values.", "", out)
+
+
+def ga_autoencoder(R):
+    k = R.choice([1, 2, 3, 0.5, -1, -2])
+    xs = R.sample([-4, -3, -2, -1, 1, 2, 3, 4], R.randint(4, 6))
+    pts = [(x, k * x) for x in xs]
+    e, d = [0.3, 0.1], [0.2, 0.2 if k > 0 else -0.1]
+    lr, ep, n = 0.005, R.choice([2000, 3000]), len(xs)
+    if k < 0:
+        e[1] = -0.1
+    for _ in range(ep):
+        for x in pts:
+            z = e[0] * x[0] + e[1] * x[1]
+            r = [d[i] * z - x[i] for i in range(2)]
+            back = r[0] * d[0] + r[1] * d[1]
+            for i in range(2):
+                d[i] -= lr * r[i] * z
+                e[i] -= lr * back * x[i]
+        if max(map(abs, e + d)) > 50:
+            return None
+    err = 0.0
+    for x in pts:
+        z = e[0] * x[0] + e[1] * x[1]
+        for i in range(2):
+            err += (d[i] * z - x[i]) ** 2 / n
+    code_v = R.choice([1.5, 2.5, -1.5, 0.5])
+    new = [d[0] * code_v, d[1] * code_v]
+    if err > 1e-6 or _gnear(new, 3) or abs(new[1] / new[0] - k) > 1e-3 or any(abs(v) < 6e-4 for v in new):
+        return None
+    code = _put(r'''#define N @n@
+
+int main(void) {
+    const double x[N][2] = {@p@};
+    double e[2] = {@e0@}, d[2] = {@d0@};    /* encoder: 2 numbers to 1, decoder: back to 2 */
+    for (int epoch = 0; epoch < @ep@; epoch++) {
+        for (int k = 0; k < N; k++) {
+            double z = e[0] * x[k][0] + e[1] * x[k][1];
+            double r0 = d[0] * z - x[k][0], r1 = d[1] * z - x[k][1];
+            double back = r0 * d[0] + r1 * d[1];
+            d[0] -= 0.005 * r0 * z;
+            d[1] -= 0.005 * r1 * z;
+            e[0] -= 0.005 * back * x[k][0];
+            e[1] -= 0.005 * back * x[k][1];
+        }
+    }
+    double error = 0;
+    for (int k = 0; k < N; k++) {
+        double z = e[0] * x[k][0] + e[1] * x[k][1];
+        error += pow(d[0] * z - x[k][0], 2) + pow(d[1] * z - x[k][1], 2);
+    }
+    printf("rebuilt %s\n", error / N < 1e-6 ? "exactly" : "with errors");
+    double code = @c@;                               /* a new code gives a new point */
+    printf("code %.1f -> (%.3f, %.3f)\n", code, d[0] * code, d[1] * code);
+    return 0;
+}
+''', n=n, p=", ".join(f"{{{a:g}, {b:g}}}" for a, b in pts), e0="0.3, " + ("0.1" if k > 0 else "-0.1"), d0="0.2, " + ("0.2" if k > 0 else "-0.1"), ep=ep, c=code_v)
+    pt = ", ".join(f"({a:g}, {b:g})" for a, b in pts)
+    return ([f"Train a linear autoencoder that squeezes the points {pt} into one number, then generate a new point from the code {code_v}.", f"Compress {pt} with an autoencoder ({ep} epochs) and decode {code_v}.", "Train a small autoencoder in C."], "stdio.h math.h",
+            ["Encode each point as one number.", "Decode it back to two numbers.", "Use the difference to the input as the error and adjust both parts.", "Decode a new code."], code,
+            f"The network must squeeze two numbers through one, so it has to find what the points have in common: they all lie on y = {k:g}x. After training it rebuilds them almost exactly. The decoder alone is then a small generator, because the code {code_v} gives the point ({new[0]:.3f}, {new[1]:.3f}), which was not in the data but lies on the same line. No labels are needed, since the input is its own target.".replace("= 1x", "= x").replace("= -1x", "= -x"), "", f"rebuilt exactly\ncode {code_v:.1f} -> ({new[0]:.3f}, {new[1]:.3f})\n")
+
+
+_GEN_FACTS = [("the workshop opens at nine", "when does the workshop open"), ("the blue bicycle costs eighty coins", "what does the blue bicycle cost"), ("the garden path is forty meters long", "how long is the garden path"), ("the old clock stopped in winter", "when did the old clock stop"), ("the bakery sells bread until noon", "until when is bread sold in the bakery"),
+              ("the ferry leaves from the north pier", "where does the ferry leave from"), ("the library lends books for three weeks", "for how long can I keep books from the library"), ("the red tent sleeps four campers", "how many campers fit in the red tent"), ("the wooden bridge closes at night", "when is the wooden bridge closed"), ("the green parrot repeats every song", "what does the green parrot repeat")]
+
+
+def ga_retrieve(R):
+    f = R.sample(_GEN_FACTS, 4)
+    docs = [a for a, _ in f]
+    hit = R.random() < 0.75
+    key = R.choice(f)[1] if hit else R.choice([k for a, k in _GEN_FACTS if a not in docs])
+    q = key
+    small = set("the at in is for from when what how where does did can many long I until".split())
+    qs = [w for w in q.split() if w not in small]
+    sc = [sum(w in d.split() for w in qs) for d in docs]
+    b = max(range(4), key=lambda i: sc[i])
+    ok = sc[b] >= 2
+    if sorted(sc)[-1] == sorted(sc)[-2] and ok or (not hit and ok) or (hit and not ok):
+        return None
+    out = "".join(f"document {i}: {s}\n" for i, s in enumerate(sc))
+    out += f"prompt: Use only this text: {docs[b]}. Question: {q}?\n" if ok else "answer: I do not have this information.\n"
+    code = _put(r'''#define DOCS 4
+
+static const char *doc[DOCS] = {
+@d@
+};
+
+int has_word(const char *text, const char *word) {
+    size_t n = strlen(word);
+    for (const char *p = strstr(text, word); p != NULL; p = strstr(p + 1, word)) {
+        if ((p == text || p[-1] == ' ') && (p[n] == ' ' || p[n] == '\0')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int main(void) {
+    const char *question = "@q@";
+    /* words that say nothing about the topic */
+    const char *skip = "the at in is for from when what how where does did can many long I until";
+    int best = 0, score[DOCS] = {0};
+    for (int i = 0; i < DOCS; i++) {
+        char copy[128];
+        snprintf(copy, sizeof copy, "%s", question);
+        for (char *w = strtok(copy, " "); w != NULL; w = strtok(NULL, " ")) {
+            score[i] += !has_word(skip, w) && has_word(doc[i], w);
+        }
+        printf("document %d: %d\n", i, score[i]);
+        best = score[i] > score[best] ? i : best;
+    }
+    if (score[best] >= 2) {
+        printf("prompt: Use only this text: %s. Question: %s?\n", doc[best], question);
+    } else {
+        puts("answer: I do not have this information.");
+    }
+    return 0;
+}
+''', d=_cqr(docs), q=q)
+    return ([f'Find the document that fits the question "{q}" and build a prompt from it. Documents: {_gq(docs)}.', f'Look up "{q}" in four short documents before answering: {_gq(docs)}.', "Write a small retrieval step for a question answering system in C."], "stdio.h string.h",
+            ["Skip words without a topic.", "Count how many question words each document contains.", "Put the best document into the prompt.", "Admit it if no document fits."], code,
+            "A language model can invent facts, so the program first looks for a text that contains the answer and hands it over together with the question. " + (f"Document {b} shares {sc[b]} words with the question and is used. " if ok else f"The best document shares only {sc[b]} word{'s' if sc[b] != 1 else ''} with the question, which is too little, so the program says that it does not know. ") + "New facts only need a new document, not a new training. Larger systems compare vectors instead of words, so they also find texts that say the same thing differently.", "", out)
+
+
+def _cqr(xs):
+    return ",\n".join(f'    "{x}"' for x in xs)
+
+
+def ga_context(R):
+    n = R.randint(5, 8)
+    t = [R.randint(8, 60) for _ in range(n)]
+    sys = R.choice([20, 30, 40])
+    lim = R.choice([120, 150, 200])
+    res = R.choice([30, 40, 50])
+    room = lim - sys - res
+    used, first = 0, n
+    while first > 0 and used + t[first - 1] <= room:
+        first -= 1
+        used += t[first]
+    if first == n or first == 0:
+        return None
+    gone = f"The {first} older ones are" if first > 1 else "The oldest one is"
+    code = _put(r'''int main(void) {
+    const int limit = @lim@, system = @sys@, answer = @res@;    /* tokens */
+    const int message[] = {@t@};             /* sizes, oldest first */
+    const int n = sizeof message / sizeof message[0];
+    int room = limit - system - answer, used = 0, first = n;
+    while (first > 0 && used + message[first - 1] <= room) {    /* newest messages first */
+        used += message[--first];
+    }
+    printf("room for %d tokens\n", room);
+    printf("keep messages %d to %d with %d tokens, drop %d\n", first + 1, n, used, first);
+    printf("total %d of %d\n", system + used + answer, limit);
+    return 0;
+}
+''', lim=lim, sys=sys, res=res, t=_js(t))
+    return ([f"Choose the newest chat messages that fit into a context of {lim} tokens. Instructions take {sys}, the answer needs {res}, and the messages have {_js(t)} tokens, oldest first.", f"Trim a chat history to a context window of {lim} tokens ({sys} for instructions, {res} reserved for the answer). Message sizes: {_js(t)}", "Trim a chat history to the context window of a language model in C."], "stdio.h",
+            ["Reserve space for the instructions and the answer.", "Add messages from the newest backwards.", "Stop at the first one that does not fit.", "Report what is dropped."], code,
+            f"A language model reads only a limited number of tokens at once, and its own answer counts too. From {lim} tokens {lim - room} are reserved, so {room} remain. The newest messages matter most, so they are kept: numbers {first + 1} to {n} with {used} tokens. {gone} dropped. The instructions always stay, because otherwise the model would forget its task. A short summary of the dropped part can save the most important facts.", "", f"room for {room} tokens\nkeep messages {first + 1} to {n} with {used} tokens, drop {first}\ntotal {sys + used + res} of {lim}\n")
+
+
+def ga_perplexity(R):
+    n = R.randint(3, 6)
+    p = [R.choice([0.05, 0.1, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.8, 0.9]) for _ in range(n)]
+    s = 0.0
+    for v in p:
+        s -= math.log(v)
+    a = s / n
+    if _gnear([a, math.exp(a)], 3) or len(set(p)) == 1:
+        return None
+    lo = p.index(min(p))
+    code = _put(r'''int main(void) {
+    const double p[] = {@p@};       /* probability the model gave to each correct word */
+    const int n = sizeof p / sizeof p[0];
+    double sum = 0;
+    for (int i = 0; i < n; i++) {
+        sum -= log(p[i]);
+    }
+    printf("average loss %.3f, perplexity %.3f\n", sum / n, exp(sum / n));
+    return 0;
+}
+''', p=_js(p))
+    return ([f"Compute the average loss and the perplexity of a language model that gave the correct words the probabilities {_js(p)}.", f"What is the perplexity for the word probabilities {_js(p)}?", "Compute the perplexity of a language model in C."], "stdio.h math.h",
+            ["Take minus the logarithm of each probability.", "Average these values.", "Apply the exponential function to the average."], code,
+            f"Perplexity tells between how many equally likely words the model is torn on average, here {math.exp(a):.3f}. A perfect model reaches 1, and pure guessing among 1000 words gives 1000. The word with the probability {p[lo]} hurts most, because the logarithm punishes sure mistakes strongly. Only compare models that use the same text and the same tokens.", "", f"average loss {a:.3f}, perplexity {math.exp(a):.3f}\n")
+
+
+def ga_repeat(R):
+    n = 4
+    w = R.sample(_GEN_WORDS, n)
+    z = [R.randint(10, 60) for _ in w]
+    pen, L = R.choice([5, 8, 10, 15]), R.randint(5, 8)
+    def gen(q):
+        c, o = [0] * n, []
+        for _ in range(L):
+            v = [a - q * b for a, b in zip(z, c)]
+            i = v.index(max(v))
+            c[i] += 1
+            o.append(w[i])
+        return o
+    a, b = gen(0), gen(pen)
+    if len(set(b)) < 2 or len(set(z)) < n:
+        return None
+    code = _put(r'''#define N @n@
+
+void generate(int penalty) {
+    static const char *word[N] = {@w@};
+    const int score[N] = {@z@};
+    int used[N] = {0};
+    printf("penalty %d:", penalty);
+    for (int step = 0; step < @L@; step++) {
+        int best = 0;
+        for (int i = 1; i < N; i++) {
+            if (score[i] - penalty * used[i] > score[best] - penalty * used[best]) {
+                best = i;
+            }
+        }
+        used[best]++;                               /* the next use of this word costs more */
+        printf(" %s", word[best]);
+    }
+    printf("\n");
+}
+
+int main(void) {
+    generate(0);
+    generate(@pen@);
+    return 0;
+}
+''', n=n, w=_gq(w), z=_js(z), L=L, pen=pen)
+    lst = ", ".join(f"{x} {y}" for x, y in zip(w, z))
+    return ([f"Generate {L} words from the fixed scores {lst}, once without and once with a repetition penalty of {pen} per use.", f"Stop a text generator from repeating itself: scores {lst}, penalty {pen}, {L} words.", "Write a repetition penalty for a text generator in C."], "stdio.h",
+            ["Count how often each word was used.", "Subtract the penalty times this count from its score.", "Take the word with the best remaining score."], code,
+            f'Without a penalty the word "{a[0]}" wins every time, because its score never changes. With {pen} points per use it loses ground after each use, so {len(set(b))} different words appear. A penalty that is too high makes the text avoid even words it needs, such as articles, so real systems use a small one or only count recent words.', "", f"penalty 0: {' '.join(a)}\npenalty {pen}: {' '.join(b)}\n")
+
+
+GENERATIVE_KINDS = [(ga_temperature, 6), (ga_topk, 6), (ga_beam, 9), (ga_names, 6), (ga_gauss, 4), (ga_denoise, 5), (ga_autoencoder, 4), (ga_retrieve, 7), (ga_context, 5), (ga_perplexity, 3), (ga_repeat, 4)]
+
+GENERATIVE_QA = [   # (wordings, the last one kept for the test; answer; entries for ask_wordings())
+    (["What is generative AI?", "How does generative AI create something new?", "What is the difference between generative AI and a classifier?"],
+     "Generative AI learns the patterns of its training data and then creates new examples that follow them, such as text, pictures, sound or program code. A classifier only gives a label to something that already exists. The results are new combinations, not looked-up copies, and they can sound right while being wrong, so facts must be checked.",
+     "@N generative AI // a generative model @D generative AI ~ a classifier // a generative model ~ a search engine @V start with generative AI in C"),
+    (["How does a language model write text?", "Why does a text generator work word by word?", "Does a language model plan whole sentences?"],
+     "A language model computes a probability for every possible next token, picks one, adds it to the text and starts again with the longer text. Everything it writes comes from this loop. It has learned which continuations are likely, not a list of facts, which explains both its fluent style and its mistakes.",
+     "@N next-token prediction // text generation @V write a text generator in C"),
+    (["What does the temperature do in text generation?", "Which temperature should I use for facts?", "Why does a high temperature give strange text?"],
+     "The scores of the next words are divided by the temperature before they become probabilities. Below 1 the best word gets even more likely, so the text is steady. Above 1 unlikely words get a better chance, so the text is more varied and more often wrong. Low values suit facts and code, higher ones stories and ideas.",
+     "@N the temperature of a text generator @V sample with a temperature in C"),
+    (["What is the difference between top-k and top-p sampling?", "Why not sample from all words?", "What is nucleus sampling?"],
+     "Both remove unlikely words before drawing. Top-k keeps a fixed number of words. Top-p, also called nucleus sampling, keeps the smallest group whose probabilities add up to p, so the number of words changes with the situation. Without a cut, the many unlikely words together get picked now and then and spoil the text.",
+     "@N top-k sampling // top-p sampling @D top-k sampling ~ top-p sampling @V write top-k sampling in C"),
+    (["What is beam search?", "Why is greedy decoding not always best?", "When should I use beam search?"],
+     "Greedy decoding takes the best word at each step, but a good first word can lead into a dead end. Beam search keeps several beginnings at once, extends all of them and keeps the best ones. It suits tasks with one right answer, such as translation or speech recognition. For free text, sampling sounds more natural.",
+     "@N beam search // greedy decoding @D greedy decoding ~ beam search // beam search ~ sampling @V write beam search in C"),
+    (["What is a prompt?", "How do I write a good prompt?", "Why does the wording of a prompt matter?"],
+     "A prompt is the text a model gets as its starting point. State the task, the needed facts, the wanted format and any limits, and give one or two examples if the format is unusual. Clear and specific wording leaves fewer ways to go wrong. Ask the model to say when it does not know, and check important answers.",
+     "@N a prompt // prompt engineering @V write a good prompt"),
+    (["Why do language models invent facts?", "What is a hallucination in generative AI?", "How can I reduce made-up answers?"],
+     "A language model picks likely words, and a likely sentence is not always a true one. Such made-up statements are called hallucinations. They become rarer if the model gets a trusted text together with the question, is told to use only that text and may answer that it does not know. Important facts still need a check.",
+     "@N a hallucination in AI"),
+    (["What is retrieval-augmented generation?", "How can a model answer questions about my own documents?", "Why look up documents before answering?"],
+     "Retrieval-augmented generation first searches a collection for texts that fit the question and puts the best ones into the prompt. The model then answers from these texts instead of from memory alone. New facts only need a new document, no new training, and the source can be shown. If nothing fits, the system should say so.",
+     "@N retrieval-augmented generation @D retrieval ~ fine-tuning @V write a document search for a chatbot in C"),
+    (["What is a context window?", "Why does a chatbot forget the start of a long chat?", "How many tokens can a model read at once?"],
+     "The context window is the number of tokens a model can read at once, including its own answer. In a long chat the oldest messages no longer fit and are left out, so the model cannot use them. Programs keep the instructions, the newest messages and perhaps a short summary of the rest. The size differs from model to model.",
+     "@N a context window @V keep a chat within the context window"),
+    (["How do image generators turn noise into a picture?", "What is a diffusion model?", "Why does an image generator work in many steps?"],
+     "During training, noise is added to pictures and a network learns to guess the clean picture behind it. To create a new one, start with pure noise, let the network guess, remove a part of the noise and repeat. Many small steps work better than one, because each guess can correct the last. A text can steer the guesses.",
+     "@N a diffusion model @D a diffusion model ~ an autoencoder @V remove noise step by step in C"),
+    (["What is an autoencoder?", "What is a latent code?", "Why squeeze data through a small layer?"],
+     "An autoencoder has two parts: the encoder squeezes the input into a few numbers, the latent code, and the decoder rebuilds the input from them. Because the code is small, the network must learn what the data has in common. It is used for compression, for finding unusual data and, by decoding new codes, for generating.",
+     "@N an autoencoder // a latent code @D an encoder ~ a decoder @V train an autoencoder in C"),
+    (["What is fine-tuning?", "What is the difference between pretraining and fine-tuning?", "When does fine-tuning make sense?"],
+     "Pretraining teaches a model general patterns from a very large collection. Fine-tuning continues with a small, well-chosen set of examples for one task or style, using a low learning rate. It makes sense when good prompts are not enough. For facts that change often, looking up documents is the better way.",
+     "@N fine-tuning // pretraining @D pretraining ~ fine-tuning"),
+    (["What is perplexity?", "How do I measure a language model?", "Is a lower perplexity better?"],
+     "Perplexity is the exponential of the average loss per token. It tells between how many equally likely tokens the model is torn on average, so lower is better and 1 is perfect. Compare it only for the same text and the same tokenizer. It does not show whether answers are useful or true; that needs separate tests.",
+     "@N perplexity @V compute perplexity in C"),
+    (["What should I watch out for when using generative AI?", "How do I use generative AI responsibly?", "May I trust code written by a model?"],
+     "Check facts and test generated code before using it. Do not enter passwords, personal data or company secrets. Respect the rights of others: use training data and results only as their terms allow. Tell people when they read or see something made by a machine, and keep a person responsible for important decisions.",
+     "@N the responsible use of generative AI"),
+]
+
+
+def make_generative(seed, tests, taken):
+    """Generative AI in small programs: (documents, test items, checks to run)."""
+    return make_area(seed, 481, "generative", GENERATIVE_KINDS, GENERATIVE_QA, 2600, 110, 14, tests, taken)
+
+
+# ----------------------------------------------------------------------------- agentic AI: small agents that think, act and check
+# Written for this dataset. The "model" is always a simple rule or a prepared script; tools, prices and places are invented.
+def _aq(xs):
+    return ", ".join(f'"{x}"' for x in xs)
+
+
+def _arows(xs, pad=8):
+    return ",\n".join(" " * pad + x for x in xs)
+
+
+def ag_loop(R):
+    item = R.sample(["lamp", "chair", "cup", "rope", "clock", "basket"], 3)
+    price = [R.randint(3, 40) for _ in item]
+    a, b = R.sample(range(3), 2)
+    n, m = R.randint(2, 6), R.randint(2, 6)
+    tot = n * price[a] + m * price[b]
+    bud = R.choice([tot - R.randint(1, 20), tot + R.randint(0, 30), tot + R.randint(0, 30)])
+    out = (f"think: I need the price of a {item[a]}\nact: price {item[a]}\nsee: {price[a]}\nthink: I need the price of a {item[b]}\nact: price {item[b]}\nsee: {price[b]}\n"
+           f"think: I know both prices\nact: total\nsee: {tot}\nthink: I can answer\nanswer: {tot} coins, " + ("within the budget\n" if tot <= bud else f"{tot - bud} too many\n"))
+    code = _put(r'''static const char *item[] = {@items@};
+static const int price[] = {@prices@};
+
+typedef struct {                                    /* what the agent knows so far */
+    int first, second, total;                       /* -1 means unknown */
+} Memory;
+
+int ask_price(int i) {                              /* tool 1 */
+    printf("act: price %s\nsee: %d\n", item[i], price[i]);
+    return price[i];
+}
+
+int main(void) {
+    const int a = @a@, b = @b@, count_a = @n@, count_b = @m@, budget = @bud@;
+    Memory known = {-1, -1, -1};
+    for (int step = 0; step < 10; step++) {         /* a limit, so the agent cannot run forever */
+        if (known.first < 0) {
+            printf("think: I need the price of a %s\n", item[a]);
+            known.first = ask_price(a);
+        } else if (known.second < 0) {
+            printf("think: I need the price of a %s\n", item[b]);
+            known.second = ask_price(b);
+        } else if (known.total < 0) {
+            known.total = count_a * known.first + count_b * known.second;       /* tool 2 */
+            printf("think: I know both prices\nact: total\nsee: %d\n", known.total);
+        } else {
+            printf("think: I can answer\nanswer: %d coins, ", known.total);
+            if (known.total <= budget) {
+                puts("within the budget");
+            } else {
+                printf("%d too many\n", known.total - budget);
+            }
+            break;
+        }
+    }
+    return 0;
+}
+''', items=_aq(item), prices=_js(price), a=a, b=b, n=n, m=m, bud=bud)
+    return ([f"Write an agent that thinks, acts and observes until it knows whether {n} x {item[a]} and {m} x {item[b]} fit a budget of {bud} coins. Prices: {', '.join(f'{x} {y}' for x, y in zip(item, price))}.", f"Simulate a think-act-observe loop with a price tool and a calculator. Task: cost of {n} x {item[a]} and {m} x {item[b]}, budget {bud}, prices {', '.join(f'{x} {y}' for x, y in zip(item, price))}.", "Write a small agent loop with tools in C."], "stdio.h",
+            ["Keep what is known in a memory.", "Let the agent decide from the memory what is missing.", "Call the tool and store its result.", "Answer when nothing is missing, and stop after 10 steps at the latest."], code,
+            f"In each turn the agent looks at its memory, chooses one action and stores what it sees. The next decision uses this new knowledge, so the order of the steps is not fixed in advance. Here it asks for two prices, computes {n} * {price[a]} + {m} * {price[b]} = {tot} and compares it with {bud}. In a real agent a language model writes the thought and picks the tool, while the loop, the tools and the step limit stay ordinary code.", "", out)
+
+
+def ag_tools(R):
+    calls = []
+    for _ in range(R.randint(4, 6)):
+        k = R.choice(["add", "sub", "mul", "div", "max", "bad", "form"])
+        a, b = R.randint(1, 30), R.randint(1, 9)
+        if k == "div" and R.random() < 0.4:
+            b = 0
+        calls.append((f"{k}({a}, {b})", k, a, b) if k not in ("bad", "form") else (f"{R.choice(['delete', 'pow', 'print'])}({a}, {b})", "bad", a, b) if k == "bad" else (f"add {a} {b}", "form", a, b))
+    out = ""
+    for t, k, a, b in calls:
+        r = {"add": lambda: a + b, "sub": lambda: a - b, "mul": lambda: a * b, "div": lambda: "error: division by zero" if b == 0 else a // b, "max": lambda: max(a, b), "bad": lambda: "error: unknown tool", "form": lambda: "error: cannot read the call"}[k]()
+        out += f"{t} -> {r}\n"
+    if "error" not in out:
+        return None
+    code = _put(r'''int add(int a, int b) { return a + b; }
+int sub(int a, int b) { return a - b; }
+int mul(int a, int b) { return a * b; }
+int divide(int a, int b) { return a / b; }
+int larger(int a, int b) { return a > b ? a : b; }
+
+static const struct {                               /* only these tools can ever run */
+    const char *name;
+    int (*run)(int, int);
+} tool[] = {{"add", add}, {"sub", sub}, {"mul", mul}, {"div", divide}, {"max", larger}};
+
+void execute(const char *call) {
+    char name[16];
+    int a, b;
+    printf("%s -> ", call);
+    if (sscanf(call, "%15[a-z](%d, %d)", name, &a, &b) != 3) {
+        puts("error: cannot read the call");
+        return;
+    }
+    for (int i = 0; i < (int)(sizeof tool / sizeof tool[0]); i++) {
+        if (strcmp(tool[i].name, name) == 0) {
+            if (tool[i].run == divide && b == 0) {
+                puts("error: division by zero");
+            } else {
+                printf("%d\n", tool[i].run(a, b));
+            }
+            return;
+        }
+    }
+    puts("error: unknown tool");
+}
+
+int main(void) {
+    static const char *from_model[] = {             /* text that a language model might write */
+@calls@
+    };
+    for (int i = 0; i < (int)(sizeof from_model / sizeof from_model[0]); i++) {
+        execute(from_model[i]);
+    }
+    return 0;
+}
+''', calls=_arows([f'"{c[0]}"' for c in calls]))
+    ne = out.count("error")
+    return ([f"Read and run the tool calls {', '.join(c[0] for c in calls)} for an agent, with clear errors for anything invalid.", f"Write a tool dispatcher for an agent with add, sub, mul, div and max, and test it with {', '.join(c[0] for c in calls)}.", "Write a tool call dispatcher for an AI agent in C."], "stdio.h string.h",
+            ["Read the tool name and two numbers from the text.", "Look the name up in a fixed table.", "Check the arguments.", "Run the function or return an error text."], code,
+            f"A model only writes text, so the program must read the call and decide whether to run it. The table is a list of everything that is allowed, and a name outside of it can never run. {ne} of the {len(calls)} calls {'fail' if ne > 1 else 'fails'} here, and the error goes back as text. That matters, because the model can read the message and correct its next call instead of the whole program crashing.", "", out)
+
+
+def ag_plan(R):
+    pool = R.choice([["buy flour", "mix dough", "heat oven", "bake bread", "slice bread"], ["choose books", "print labels", "pack boxes", "load van", "drive home"], ["measure wall", "buy paint", "cover floor", "paint wall", "clean brushes"], ["read data", "clean data", "train model", "test model", "write report"]])
+    n = len(pool)
+    dep = [[] for _ in range(n)]
+    for i in range(1, n):
+        dep[i] = sorted(R.sample(range(i), R.randint(1, min(2, i)) if R.random() < 0.85 else 0))
+    perm = list(range(n))
+    R.shuffle(perm)
+    names = [pool[p] for p in perm]
+    pos = {p: i for i, p in enumerate(perm)}
+    need = [sum(1 << pos[d] for d in dep[p]) for p in perm]
+    fail = R.randrange(n) if R.random() < 0.5 else -1
+    done, out, tries, step = 0, "", [0] * n, 0
+    while done != (1 << n) - 1:
+        i = next(i for i in range(n) if not done >> i & 1 and need[i] & done == need[i])
+        step += 1
+        tries[i] += 1
+        if i == fail and tries[i] == 1:
+            out += f"{step}. {names[i]}: failed, try again\n"
+        else:
+            done |= 1 << i
+            out += f"{step}. {names[i]}: done\n"
+    code = _put(r'''#define STEPS @n@
+
+static const char *task[STEPS] = {@names@};
+static const unsigned needs[STEPS] = {@need@};      /* bit i: task i must be done first */
+
+int perform(int i, int attempt) {                   /* simulated work */
+    return !(i == @fail@ && attempt == 1);
+}
+
+int main(void) {
+    unsigned done = 0;
+    int attempts[STEPS] = {0};
+    for (int step = 1; step <= 3 * STEPS && done != (1u << STEPS) - 1; step++) {
+        int next = -1;
+        for (int i = 0; i < STEPS && next < 0; i++) {
+            if (!(done >> i & 1) && (needs[i] & done) == needs[i]) {
+                next = i;                           /* everything it needs is finished */
+            }
+        }
+        if (next < 0) {
+            puts("the plan has a circle");
+            return 1;
+        }
+        if (perform(next, ++attempts[next])) {
+            done |= 1u << next;
+            printf("%d. %s: done\n", step, task[next]);
+        } else {
+            printf("%d. %s: failed, try again\n", step, task[next]);
+        }
+    }
+    return 0;
+}
+''', n=n, names=_aq(names), need=_js([f"0x{v:02X}" for v in need]), fail=fail)
+    desc = "; ".join(f"{pool[p]} needs {_and([pool[d] for d in dep[p]])}" if dep[p] else f"{pool[p]} needs nothing" for p in perm)
+    return ([f"Let an agent carry out a plan in the right order: {desc}." + (f" The task {names[fail]} fails once." if fail >= 0 else ""), f"Execute a plan with dependencies step by step: {desc}." + (f" Simulate one failure of {names[fail]}." if fail >= 0 else ""), "Write an agent that executes a plan with dependencies in C."], "stdio.h",
+            ["Store for each task which others must be done first.", "Pick a task whose needs are all finished.", "Mark it as done, or try it again if it failed.", "Stop when everything is done."], code,
+            "A big goal becomes manageable when it is split into small tasks with clear needs. The agent never works through the list blindly; it asks after every step what is possible now. " + (f"When {names[fail]} fails, the task stays open and is chosen again, so one problem does not ruin the plan. " if fail >= 0 else "Here every task works at the first attempt. ") + "The bits of a number store the needs, so one comparison checks them all. The step limit protects against tasks that never succeed.", "", out)
+
+
+def ag_retry(R):
+    ok, lim, wait = R.randint(2, 5), R.choice([3, 4, 5]), R.choice([1, 2])
+    fb = R.random() < 0.6
+    out, t, w, good = "", 0, wait, False
+    for a in range(1, lim + 1):
+        if a >= ok:
+            out += f"{t} s: attempt {a} works\n"
+            good = True
+            break
+        out += f"{t} s: attempt {a} fails\n"
+        if a < lim:
+            t += w
+            w *= 2
+    if not good:
+        out += "use the saved answer from yesterday\n" if fb else "give up and tell the user\n"
+    code = _put(r'''#define ATTEMPTS @lim@
+
+int call_tool(int attempt) {                        /* simulated service that recovers after a while */
+    return attempt >= @ok@;
+}
+
+int main(void) {
+    int now = 0, wait = @wait@;                         /* seconds */
+    for (int attempt = 1; attempt <= ATTEMPTS; attempt++) {
+        if (call_tool(attempt)) {
+            printf("%d s: attempt %d works\n", now, attempt);
+            return 0;
+        }
+        printf("%d s: attempt %d fails\n", now, attempt);
+        if (attempt < ATTEMPTS) {
+            now += wait;
+            wait *= 2;                              /* give the service more time to recover */
+        }
+    }
+    puts("@last@");
+    return 0;
+}
+''', lim=lim, ok=ok, wait=wait, last="use the saved answer from yesterday" if fb else "give up and tell the user")
+    return ([f"Let an agent call an unreliable tool up to {lim} times, waiting {wait} s and then twice as long each time. The tool works from attempt {ok} on." + (" Use a saved answer if all attempts fail." if fb else " Report a failure if all attempts fail."), f"Simulate retries with growing pauses: {lim} attempts, first pause {wait} s, success from attempt {ok}{', with a saved answer as a last resort' if fb else ''}.", "Write tool calls with retries and growing pauses for an agent in C."], "stdio.h",
+            ["Call the tool.", "After a failure, wait and double the pause.", f"Stop after {lim} attempts.", "Fall back to a saved answer." if fb else "Tell the user what happened."], code,
+            "Tools on other computers fail now and then, often only for a moment. Trying again at once would add load to a service that is already in trouble, so each pause is twice as long as the last. " + (f"Here attempt {ok} works after {t} s. " if good else f"All {lim} attempts fail here, because the service would only work at attempt {ok}. " + ("An older answer is better than none, but the agent should say that it is old. " if fb else "An honest message is better than an invented result. ")) + "Only repeat actions that do no harm when they run twice; a payment, for example, needs a check first.", "", out)
+
+
+def ag_guard(R):
+    acts = [("read notes", 0, 1), ("search files", 0, 1), ("write draft", 1, 2), ("send message", 2, 3), ("delete folder", 2, 2), ("buy ticket", 2, R.randint(8, 30)), ("rename file", 1, 1), ("make backup", 0, 2)]
+    seq = R.sample(acts, R.randint(4, 6))
+    bud = R.choice([8, 10, 15, 25])
+    ans = [R.random() < 0.5 for _ in seq]
+    if not any(a[1] == 2 for a in seq):
+        return None
+    out, left = "", bud
+    for (n, r, c), y in zip(seq, ans):
+        if c > left:
+            out += f"{n}: stopped, costs {c} but only {left} left\n"
+        elif r == 2 and not y:
+            out += f"{n}: the user said no\n"
+        else:
+            left -= c
+            out += f"{n}: done{' after asking' if r == 2 else ''}, {left} left\n"
+    code = _put(r'''enum { SAFE, CHANGES, RISKY };
+
+int main(void) {
+    static const struct {
+        const char *name;
+        int risk, cost, user_agrees;                /* the answer is only used if the agent asks */
+    } action[] = {
+@rows@
+    };
+    int left = @bud@;                                  /* budget for the whole task */
+    for (int i = 0; i < (int)(sizeof action / sizeof action[0]); i++) {
+        printf("%s: ", action[i].name);
+        if (action[i].cost > left) {
+            printf("stopped, costs %d but only %d left\n", action[i].cost, left);
+        } else if (action[i].risk == RISKY && !action[i].user_agrees) {
+            puts("the user said no");
+        } else {
+            left -= action[i].cost;
+            printf("done%s, %d left\n", action[i].risk == RISKY ? " after asking" : "", left);
+        }
+    }
+    return 0;
+}
+''', rows=_arows([f'{{"{n}", {["SAFE", "CHANGES", "RISKY"][r]}, {c}, {int(y)}}}' for (n, r, c), y in zip(seq, ans)]), bud=bud)
+    return ([f"Check the actions of an agent before they run: risky ones need the user's consent, and the budget is {bud}. Actions: {'; '.join(f'{n} (cost {c}' + (', risky, user says ' + ('yes' if y else 'no') if r == 2 else '') + ')' for (n, r, c), y in zip(seq, ans))}.", f"Write a guard for an agent with a budget of {bud} that asks before {_and([n for n, r, _ in seq if r == 2])}. Actions with costs: {', '.join(f'{n} {c}' for n, _, c in seq)}; answers of the user in this order: {', '.join('yes' if y else 'no' for (_, r, _), y in zip(seq, ans) if r == 2)}.", "Write a permission check for an AI agent in C."], "stdio.h",
+            ["Give every action a risk level and a cost.", "Refuse actions above the remaining budget.", "Ask the user before a risky one.", "Subtract the cost and continue."], code,
+            "An agent can misunderstand its task, so the limits belong in ordinary code that the model cannot talk its way around. Reading is harmless and runs at once. Sending, deleting and buying cannot be undone, so a person decides. The budget also stops an agent that is caught in a loop. " + f"At the end {left} of {bud} units are left. A refusal is not a crash: the agent simply goes on with the next step.", "", out)
+
+
+def ag_memory(R):
+    facts = R.sample([("name of the dog", "Pebble"), ("favorite color", "green"), ("meeting room", "7"), ("garden gate code word", "maple"), ("train time", "9:40"), ("shoe size", "41"), ("paint for the door", "blue"), ("size of the table", "120 cm")], R.randint(3, 5))
+    cap = R.randint(2, 3)
+    ops, mem, clock, out = [], [], 0, ""
+    known = []
+    for i in range(R.randint(6, 9)):
+        if len(known) < len(facts) and (not known or R.random() < 0.55):
+            f = facts[len(known)]
+            known.append(f)
+            ops.append((f[0], f[1]))
+        else:
+            ops.append((R.choice(known)[0], None))
+    if sum(v is None for _, v in ops) < 2 or len(known) <= cap:
+        return None
+    for k, v in ops:
+        clock += 1
+        hit = next((m for m in mem if m[0] == k), None)
+        if v is None:
+            if hit:
+                hit[2] = clock
+                out += f"{k}? {hit[1]}\n"
+            else:
+                out += f"{k}? forgotten, ask again\n"
+        else:
+            if len(mem) == cap:
+                old = min(mem, key=lambda m: m[2])
+                out += f"forget {old[0]}\n"
+                mem.remove(old)
+                mem.append([k, v, clock])
+            else:
+                mem.append([k, v, clock])
+            out += f"remember {k}\n"
+    code = _put(r'''#define SLOTS @cap@                                     /* the memory is small on purpose */
+
+typedef struct {
+    const char *key, *value;
+    int last_use;
+} Note;
+
+static Note note[SLOTS];
+static int used, now;
+
+Note *find(const char *key) {
+    for (int i = 0; i < used; i++) {
+        if (strcmp(note[i].key, key) == 0) {
+            note[i].last_use = now;                 /* a useful note stays longer */
+            return &note[i];
+        }
+    }
+    return NULL;
+}
+
+void remember(const char *key, const char *value) {
+    int at = used;
+    if (used < SLOTS) {
+        used++;
+    } else {
+        at = 0;
+        for (int i = 1; i < SLOTS; i++) {
+            at = note[i].last_use < note[at].last_use ? i : at;
+        }
+        printf("forget %s\n", note[at].key);
+    }
+    note[at] = (Note){key, value, now};
+    printf("remember %s\n", key);
+}
+
+int main(void) {
+    static const char *talk[][2] = {                /* no value means a question */
+@ops@
+    };
+    for (int i = 0; i < (int)(sizeof talk / sizeof talk[0]); i++) {
+        now++;
+        if (talk[i][1] != NULL) {
+            remember(talk[i][0], talk[i][1]);
+            continue;
+        }
+        Note *n = find(talk[i][0]);
+        printf("%s? %s\n", talk[i][0], n != NULL ? n->value : "forgotten, ask again");
+    }
+    return 0;
+}
+''', cap=cap, ops=_arows([f'{{"{k}", ' + (f'"{v}"' if v else "NULL") + "}" for k, v in ops]))
+    lost = out.count("forgotten")
+    return ([f"Give an agent a memory for {cap} notes that drops the one unused for the longest time. Conversation: {'; '.join(f'{k} = {v}' if v else k + '?' for k, v in ops)}.", f"Simulate the small memory of an agent ({cap} notes): {'; '.join(f'store {k} = {v}' if v else 'ask ' + k for k, v in ops)}.", "Write a small memory for an AI agent in C."], "stdio.h string.h",
+            ["Store each fact as a key with a value.", "Note the time of every use.", "If the memory is full, drop the note with the oldest use.", "Answer questions from the memory or admit the gap."], code,
+            f"An agent needs a memory for facts that no longer fit into its context. With room for only {cap} notes something has to go, and the note that was not used for the longest time is the least likely to be needed. " + (f"{lost} question{'s find' if lost > 1 else ' finds'} nothing any more, and the agent says so instead of guessing. " if lost else "All questions can still be answered here. ") + "Larger systems keep all notes in a file or database and search for the fitting ones. Private facts should only be stored with permission.", "", out)
+
+
+def ag_router(R):
+    team = [("math", ["sum", "average", "percent", "divide"]), ("travel", ["train", "hotel", "ticket", "route"]), ("cooking", ["recipe", "oven", "soup", "dough"]), ("garden", ["plant", "water", "seed", "soil"])]
+    T = R.sample(team, 3)
+    P = {"math": ["what is the average of these numbers", "divide the sum by four", "how many percent is this"], "travel": ["find a train to the coast", "book a hotel near the route", "is my ticket valid"], "cooking": ["a recipe for tomato soup", "how hot must the oven be", "why does the dough stick"], "garden": ["how often should I water this plant", "which soil does this seed need", "when do I plant beans"]}
+    P0 = ["tell me a story", "what time is it", "sing a song"]
+    q = [R.choice(P[t[0]]) for t in R.sample(T, 2)] + [R.choice(P0)] + [R.choice(P[R.choice(T)[0]])]
+    q = list(dict.fromkeys(q))
+    R.shuffle(q)
+    out = ""
+    for x in q:
+        s = [sum(w in x.split() for w in t[1]) for t in T]
+        b = max(range(3), key=lambda i: s[i])
+        out += f"{x} -> {T[b][0] + ' agent' if s[b] else 'ask the user what is meant'}\n"
+    code = _put(r'''#define AGENTS 3
+
+static const struct {
+    const char *name;
+    const char *words[4];
+} agent[AGENTS] = {
+@team@
+};
+
+int main(void) {
+    static const char *request[] = {
+@q@
+    };
+    for (int r = 0; r < (int)(sizeof request / sizeof request[0]); r++) {
+        int score[AGENTS] = {0}, best = 0;
+        char copy[96];
+        snprintf(copy, sizeof copy, "%s", request[r]);
+        for (char *w = strtok(copy, " "); w != NULL; w = strtok(NULL, " ")) {
+            for (int k = 0; k < AGENTS * 4; k++) {
+                score[k / 4] += strcmp(w, agent[k / 4].words[k % 4]) == 0;
+            }
+        }
+        for (int a = 1; a < AGENTS; a++) {
+            best = score[a] > score[best] ? a : best;
+        }
+        if (score[best] > 0) {
+            printf("%s -> %s agent\n", request[r], agent[best].name);
+        } else {
+            printf("%s -> ask the user what is meant\n", request[r]);
+        }
+    }
+    return 0;
+}
+''', team=_arows([f'{{"{a}", {{{_aq(w)}}}}}' for a, w in T], 4), q=_arows([f'"{x}"' for x in q]))
+    return ([f"Send each request to the right specialist agent ({_and([t[0] for t in T])}) by keywords: {'; '.join(q)}.", f"Write a router that hands requests to a {T[0][0]}, a {T[1][0]} or a {T[2][0]} agent: {'; '.join(q)}.", "Write a router for several AI agents in C."], "stdio.h string.h",
+            ["Give each agent a list of words.", "Count the matching words of the request.", "Choose the agent with the most matches.", "Ask back if nothing matches."], code,
+            "One agent with many tools and long instructions gets confused easily. Several specialists with short instructions work better, but somebody has to hand out the work. The router counts known words, and a request without any of them goes back to the user, because guessing would waste a whole run. In larger systems a small language model makes this decision, and the keyword version stays a fast and cheap first filter.", "", out)
+
+
+def ag_checker(R):
+    n = R.randint(3, 5)
+    x = [R.randint(2, 30) for _ in range(n)]
+    task = R.choice(["sum", "largest", "even"])
+    right = {"sum": sum(x), "largest": max(x), "even": sum(v % 2 == 0 for v in x)}[task]
+    off = {"sum": x[-1], "largest": max(x) - x[0], "even": -1}[task]
+    first = {"sum": sum(x[:-1]), "largest": x[0], "even": right + 1}[task]
+    if first == right:
+        return None
+    say = {"sum": "the sum", "largest": "the largest number", "even": "the number of even values"}[task]
+    draft = {"sum": "for (int i = 0; i < n - 1 + round; i++) {     /* the first draft forgets the last number */\n        result += x[i];\n    }", "largest": "result = x[0];\n    for (int i = 1; i < n && round > 0; i++) {      /* the first draft looks at one number only */\n        result = x[i] > result ? x[i] : result;\n    }", "even": "for (int i = 0; i < n; i++) {\n        result += x[i] % 2 == 0;\n    }\n    result += round == 0;                           /* the first draft counts one too many */"}[task]
+    chk = {"sum": "for (int i = 0; i < n; i++) {\n        answer -= x[i];                             /* must end at 0 */\n    }\n    return answer == 0;", "largest": "int found = 0;\n    for (int i = 0; i < n; i++) {\n        if (x[i] > answer) {\n            return 0;\n        }\n        found |= x[i] == answer;\n    }\n    return found;", "even": "for (int i = 0; i < n; i++) {\n        answer -= x[i] % 2 == 0;\n    }\n    return answer == 0;"}[task]
+    code = _put(r'''int worker(const int *x, int n, int round) {        /* a simulated agent that improves after feedback */
+    int result = 0;
+    @draft@
+    return result;
+}
+
+int checker(const int *x, int n, int answer) {      /* tests the answer without trusting the worker */
+    @chk@
+}
+
+int main(void) {
+    const int x[] = {@x@};
+    const int n = sizeof x / sizeof x[0];
+    for (int round = 0; round < 3; round++) {
+        int answer = worker(x, n, round);
+        printf("round %d: worker says %d, ", round + 1, answer);
+        if (checker(x, n, answer)) {
+            puts("checker accepts");
+            return 0;
+        }
+        puts("checker rejects");
+    }
+    puts("no accepted answer");
+    return 1;
+}
+''', draft=draft, chk=chk, x=_js(x))
+    return ([f"Let a worker agent compute {say} of {_js(x)} and a checker agent test it, with a wrong first draft and a second round.", f"Simulate two agents, one that answers and one that checks. Task: {say} of {_js(x)}. The first answer is wrong.", "Write a worker and a checker agent in C."], "stdio.h",
+            ["Let the worker give an answer.", "Test it with a separate function.", "Send it back if the test fails.", "Stop after three rounds."], code,
+            f"The worker's first answer {first} is wrong, and the checker notices it. In the second round the worker returns {right}, which passes. The two are separate on purpose: whoever made a mistake often overlooks it when checking. A test that computes something is stronger than a second opinion, so agents that write programs should compile and run them. The limit of three rounds keeps the pair from arguing forever.", "", f"round 1: worker says {first}, checker rejects\nround 2: worker says {right}, checker accepts\n")
+
+
+def ag_explore(R):
+    h, w = R.randint(4, 5), R.randint(5, 7)
+    g = [["#" if R.random() < 0.25 else "." for _ in range(w)] for _ in range(h)]
+    g[0][0], g[h - 1][w - 1] = ".", "."
+    m = ["".join(r) for r in g]
+    from collections import deque
+    known = [[False] * w for _ in range(h)]
+    r = c = 0
+    moves = plans = 0
+    D = [(0, 1), (1, 0), (0, -1), (-1, 0)]
+    res = None
+    while (r, c) != (h - 1, w - 1):
+        for a, b in D:
+            if 0 <= r + a < h and 0 <= c + b < w:
+                known[r + a][c + b] = True
+        dist = {(h - 1, w - 1): 0}
+        dq = deque(dist)
+        while dq:
+            p = dq.popleft()
+            for a, b in D:
+                q = (p[0] + a, p[1] + b)
+                if 0 <= q[0] < h and 0 <= q[1] < w and q not in dist and not (known[q[0]][q[1]] and m[q[0]][q[1]] == "#"):
+                    dist[q] = dist[p] + 1
+                    dq.append(q)
+        plans += 1
+        if (r, c) not in dist:
+            res = f"no way, {moves} moves\n"
+            break
+        for a, b in D:
+            q = (r + a, c + b)
+            if q in dist and dist[q] == dist[(r, c)] - 1:
+                r, c = q
+                break
+        moves += 1
+        if moves > 60:
+            return None
+    walls = sum(known[i][j] and m[i][j] == "#" for i in range(h) for j in range(w))
+    out = (res or f"goal reached after {moves} moves\n") + f"{plans} plans, {walls} walls seen\n"
+    if walls == 0:
+        return None
+    code = _put(r'''#define H @h@
+#define W @w@
+
+static const char *world[H] = {@m@};   /* the agent cannot see this map */
+static int wall[H][W];                              /* what it has learned about it */
+static const int dr[4] = {0, 1, 0, -1}, dc[4] = {1, 0, -1, 0};
+
+int inside(int r, int c) {
+    return r >= 0 && r < H && c >= 0 && c < W;
+}
+
+void plan(int dist[H][W]) {                         /* distance to the goal, unknown cells count as free */
+    int queue[H * W], head = 0, tail = 0;
+    memset(dist, -1, sizeof(int) * H * W);
+    dist[H - 1][W - 1] = 0;
+    queue[tail++] = H * W - 1;
+    while (head < tail) {
+        int r = queue[head] / W, c = queue[head] % W;
+        head++;
+        for (int k = 0; k < 4; k++) {
+            int y = r + dr[k], x = c + dc[k];
+            if (inside(y, x) && dist[y][x] < 0 && !wall[y][x]) {
+                dist[y][x] = dist[r][c] + 1;
+                queue[tail++] = y * W + x;
+            }
+        }
+    }
+}
+
+int main(void) {
+    int r = 0, c = 0, moves = 0, plans = 0, walls = 0, dist[H][W];
+    while (r != H - 1 || c != W - 1) {
+        for (int k = 0; k < 4; k++) {               /* look at the four neighbors */
+            int y = r + dr[k], x = c + dc[k];
+            if (inside(y, x) && world[y][x] == '#' && !wall[y][x]) {
+                wall[y][x] = 1;
+                walls++;
+            }
+        }
+        plan(dist);
+        plans++;
+        if (dist[r][c] < 0) {
+            break;
+        }
+        for (int k = 0; k < 4; k++) {
+            int y = r + dr[k], x = c + dc[k];
+            if (inside(y, x) && dist[y][x] >= 0 && dist[y][x] == dist[r][c] - 1) {
+                r = y;
+                c = x;
+                break;
+            }
+        }
+        moves++;
+    }
+    if (r == H - 1 && c == W - 1) {
+        printf("goal reached after %d moves\n", moves);
+    } else {
+        printf("no way, %d moves\n", moves);
+    }
+    printf("%d plans, %d walls seen\n", plans, walls);
+    return 0;
+}
+''', h=h, w=w, m=_aq(m))
+    return ([f"Let an agent find its way from the top left to the bottom right of the unknown map {' '.join(m)}, seeing only its four neighbors and planning again after each step.", f"Simulate an agent that explores {' '.join(m)} (# is a wall) and replans whenever it learns more.", "Write an agent that explores an unknown map in C."], "stdio.h string.h",
+            ["Look at the neighboring cells and note the walls.", "Compute distances to the goal, with unknown cells as free.", "Take one step along the shortest way.", "Repeat until the goal is reached or no way is left."], code,
+            "The agent does not know the map, so its plan is only as good as its knowledge. It assumes the best about unknown cells, walks one step and plans again with what it has seen. " + (f"There is no way to the goal, and the agent finds this out after {moves} moves, when every possible path is blocked by walls it has seen. " if res else f"It arrives after {moves} moves" + (f", although the shortest way from corner to corner without walls takes {h + w - 2}. " if moves > h + w - 2 else ", which is the shortest possible number. ")) + "Acting, observing and planning in turns is what separates an agent from a program that follows a fixed list.", "", out)
+
+
+def ag_score(R):
+    n = R.randint(4, 7)
+    lim = R.choice([5, 6, 8])
+    run = [(R.random() < 0.7, R.randint(1, lim + 2), R.randint(200, 900)) for _ in range(n)]
+    ok = [a and b <= lim for a, b, _ in run]
+    if not 0 < sum(ok) < n:
+        return None
+    s = sum(b for (a, b, _), o in zip(run, ok) if o)
+    tk = sum(t for _, _, t in run)
+    if abs(s / sum(ok) * 100 % 1 - 0.5) < 1e-6 or abs(100 * sum(ok) / n * 10 % 1 - 0.5) < 1e-6:
+        return None
+    late = sum(a and b > lim for a, b, _ in run)
+    code = _put(r'''#define STEP_LIMIT @lim@
+
+int main(void) {
+    static const struct {
+        int correct, steps, tokens;
+    } run[] = {@run@};
+    const int n = sizeof run / sizeof run[0];
+    int solved = 0, late = 0, steps = 0, tokens = 0;
+    for (int i = 0; i < n; i++) {
+        tokens += run[i].tokens;                    /* failed runs cost something too */
+        if (run[i].correct && run[i].steps <= STEP_LIMIT) {
+            solved++;
+            steps += run[i].steps;
+        } else if (run[i].correct) {
+            late++;
+        }
+    }
+    printf("solved %d of %d (%.1f%%), %d too late\n", solved, n, 100.0 * solved / n, late);
+    if (solved > 0) {
+        printf("%.2f steps and %d tokens per solved task\n", (double)steps / solved, tokens / solved);
+    }
+    return 0;
+}
+''', lim=lim, run=", ".join("{" + f"{int(a)}, {b}, {t}" + "}" for a, b, t in run))
+    return ([f"Measure an agent from its runs (correct, steps, tokens): {', '.join(f'({int(a)}, {b}, {t})' for a, b, t in run)}. A run counts only within {lim} steps.", f"Compute the success rate, the steps and the tokens per solved task for the agent runs {', '.join(f'({int(a)}, {b}, {t})' for a, b, t in run)} with a limit of {lim} steps.", "Evaluate the runs of an AI agent in C."], "stdio.h",
+            ["Count a run as solved if the result is correct and within the limit.", "Add up the steps of the solved runs.", "Add up the tokens of all runs.", "Print the rates."], code,
+            f"A single good run says little, so an agent is tested on many tasks. {sum(ok)} of {n} runs are solved. " + (f"{late} more would be correct but took{'' if late != 1 else ''} longer than {lim} steps. " if late else "") + f"The tokens of the failed runs are paid as well, so they are divided among the solved ones, which gives {tk // sum(ok)} per solved task. Comparing two versions only makes sense with the same tasks and the same limit.", "",
+            f"solved {sum(ok)} of {n} ({100 * sum(ok) / n:.1f}%), {late} too late\n{s / sum(ok):.2f} steps and {tk // sum(ok)} tokens per solved task\n")
+
+
+AGENTS_KINDS = [(ag_loop, 7), (ag_tools, 7), (ag_plan, 6), (ag_retry, 1), (ag_guard, 6), (ag_memory, 6), (ag_router, 3), (ag_checker, 5), (ag_explore, 6), (ag_score, 4)]
+
+AGENTS_QA = [   # (wordings, the last one kept for the test; answer; entries for ask_wordings())
+    (["What is agentic AI?", "What is an AI agent?", "How does an agent differ from a chatbot?"],
+     "An AI agent works toward a goal in several steps. It decides what to do next, uses tools such as a search or a calculator, looks at the result and continues until the goal is reached. A plain chatbot only answers with text. Because an agent acts, it needs limits, checks and a person for risky decisions.",
+     "@N agentic AI // an AI agent @D an AI agent ~ a chatbot // agentic AI ~ generative AI @V write an AI agent in C"),
+    (["How does an agent loop work?", "What does think, act, observe mean?", "How does an agent decide what to do next?"],
+     "An agent loop repeats three things: think about what is missing, act by calling a tool, and observe the result. The observation is added to what the agent knows, and the next thought builds on it. That way it can react to surprises, which a fixed list of steps cannot. The loop ends with an answer or at a step limit.",
+     "@N an agent loop @D an agent loop ~ a fixed script @V write an agent loop in C"),
+    (["What is tool calling?", "How can a language model use a calculator?", "Who runs the tool that a model asks for?"],
+     "The model gets a list of tools with names and arguments. When it needs one, it writes a call as text, for example add(3, 4). The program around it reads the call, checks it, runs the function and gives the result back as new text. The model itself never runs anything, so the program decides what is allowed.",
+     "@N tool calling // function calling in AI @V run tool calls of a model in C // write a tool dispatcher in C"),
+    (["How do agents plan?", "Why split a goal into small tasks?", "What should an agent do when a step fails?"],
+     "An agent splits a goal into small tasks and notes which ones depend on others. It then does a task whose needs are met and checks the result. If a step fails, it tries again, chooses another way or changes the plan. Small tasks are easier to check, and one mistake does not spoil everything.",
+     "@N planning for agents @V write a planning agent in C"),
+    (["What kinds of memory does an agent have?", "How does an agent remember things between chats?", "What is the difference between short-term and long-term memory of an agent?"],
+     "The short-term memory is the text in the context window: the task, the last steps and their results. It is lost when the chat ends. The long-term memory is a file or database with notes that the agent can search and add to its context when they fit. Private facts belong there only with permission, and it must be possible to delete them.",
+     "@N the memory of an agent @D short-term memory ~ long-term memory of an agent @V write a memory for an agent in C"),
+    (["How do I keep an AI agent safe?", "Which actions should an agent ask about?", "Why does an agent need limits?"],
+     "Give the agent only the tools and rights it needs. Let it read freely, but ask a person before it sends, buys, deletes or publishes something. Set limits for steps, time and cost, and write down every action. These rules belong in the program, not only in the prompt, because a model can misread or ignore instructions.",
+     "@N the safety of an AI agent // a human in the loop @V limit what an agent may do"),
+    (["What is prompt injection?", "Why should an agent not trust every text it reads?", "Can a web page give orders to an agent?"],
+     "Prompt injection means that a text the agent reads, such as a page or a message, contains instructions meant to change its behavior. Such text is data, not an order from the user. Keep the two apart, give the agent few rights, allow only known tools and ask the user before anything risky. No single measure is enough.",
+     "@N prompt injection"),
+    (["When do several agents make sense?", "What is a multi-agent system?", "Why use a checker agent?"],
+     "In a multi-agent system each agent has its own role, for example one that writes and one that checks. Short instructions and few tools per agent make mistakes rarer, and a separate checker sees errors that the author misses. The price is more messages, more cost and more ways to misunderstand. Start with one agent and add others only for a clear reason.",
+     "@N a multi-agent system // a checker agent @D one agent ~ several agents @V write two agents that work together in C"),
+    (["What does a router do in an agent system?", "How are requests sent to the right agent?", "What if no agent fits a request?"],
+     "A router reads a request and hands it to the specialist that fits, such as one for travel or one for math. Simple routers count keywords, and others ask a small model. If nothing fits, it should ask the user or use a general agent instead of guessing. Test the router alone, because a wrong choice there spoils all later steps.",
+     "@N an agent router @V write a router for agents in C"),
+    (["How do I test an AI agent?", "How is the quality of an agent measured?", "Why is one good run of an agent not enough?"],
+     "Collect many tasks with results that a program can check. Run the agent on all of them, several times if it works with random choices. Measure how often it succeeds, how many steps it needs and what it costs, including failed runs. Compare versions only on the same tasks, and read some runs, because a correct result can come from a bad way.",
+     "@N the success rate of an agent @V evaluate an AI agent"),
+    (["Why does an agent need a step limit?", "What happens when an agent is stuck in a loop?", "How do I stop an agent that repeats itself?"],
+     "An agent can repeat the same failing action again and again. A step limit ends the run in any case. It also helps to notice when an action did not change anything and not to offer it again. When the limit is reached, the agent should report what it has tried and what is missing instead of inventing a result.",
+     "@N a step limit for agents"),
+    (["When is a normal program better than an agent?", "Do I need an AI agent for my task?", "What are the drawbacks of agents?"],
+     "If the steps are always the same, a normal program is faster, cheaper and gives the same result every time. An agent pays off when the way to the goal is not known in advance and depends on what is found. Its drawbacks are cost, waiting time and results that vary. Often a mix works best: fixed code with a model for one decision.",
+     "@N the drawbacks of AI agents @D a normal program ~ an AI agent"),
+]
+
+
+def make_agents(seed, tests, taken):
+    """Agentic AI in small programs: (documents, test items, checks to run)."""
+    return make_area(seed, 491, "agents", AGENTS_KINDS, AGENTS_QA, 2400, 110, 14, tests, taken)
+
+
+# ----------------------------------------------------------------------------- fuzzy logic, fuzzy control of simulated devices, and more reinforcement learning
+# Written for this dataset. All devices, limits and sensor values are invented and simulated.
+def _tri(x, a, b, c):
+    return 0.0 if x <= a or x >= c else ((x - a) / (b - a) if x <= b else (c - x) / (c - b))
+
+
+def _trap(x, a, b, c, d):
+    return 0.0 if x <= a or x >= d else 1.0 if b <= x <= c else ((x - a) / (b - a) if x < b else (d - x) / (d - c))
+
+
+def _fnear(vals, d):
+    return any(abs(abs(v) * 10 ** d % 1 - 0.5) < 1e-6 for v in vals)
+
+
+_TRI = r'''double triangle(double x, double left, double top, double right) {
+    if (x <= left || x >= right) {
+        return 0;
+    }
+    return x <= top ? (x - left) / (top - left) : (right - x) / (right - top);
+}
+'''
+
+_RAMP = r'''double falling(double x, double from, double to) {  /* 1 below from, 0 above to */
+    return x <= from ? 1 : x >= to ? 0 : (to - x) / (to - from);
+}
+'''
+
+
+def _fall(x, a, b):
+    return 1.0 if x <= a else 0.0 if x >= b else (b - x) / (b - a)
+
+
+def fz_member(R):
+    what, unit, lo, step = R.choice([("temperature", "degrees", 0, 10), ("speed", "km/h", 0, 20), ("distance", "cm", 0, 30), ("humidity", "%", 0, 25), ("water level", "cm", 0, 15), ("brightness", "%", 0, 25)])
+    names = {"temperature": ["cold", "mild", "hot"], "speed": ["slow", "medium", "fast"], "distance": ["near", "middle", "far"], "humidity": ["dry", "normal", "damp"], "water level": ["low", "medium", "high"], "brightness": ["dark", "normal", "bright"]}[what]
+    a, b, c = lo + step, lo + 2 * step, lo + 3 * step
+    xs = sorted(R.sample(range(lo + 1, lo + 4 * step), R.randint(3, 5)))
+    v = [(_fall(x, a, b), _tri(x, a, b, c), 1 - _fall(x, b, c)) for x in xs]
+    if _fnear(sum(v, ()), 2):
+        return None
+    code = _put(r'''@ramp@
+@tri@
+int main(void) {
+    const int x[] = {@x@};                 /* @what@ in @unit@ */
+    for (int i = 0; i < (int)(sizeof x / sizeof x[0]); i++) {
+        double low = falling(x[i], @a@, @b@), middle = triangle(x[i], @a@, @b@, @c@), high = 1 - falling(x[i], @b@, @c@);
+        printf("%d: @n0@ %.2f, @n1@ %.2f, @n2@ %.2f\n", x[i], low, middle, high);
+    }
+    return 0;
+}
+''', ramp=_RAMP, tri=_TRI, x=_js(xs), what=what, unit=unit, a=a, b=b, c=c, n0=names[0], n1=names[1], n2=names[2])
+    x0, w0 = next(((x, w) for x, w in zip(xs, v) if sum(0 < q < 1 for q in w) == 2), (xs[0], v[0]))
+    return ([f"Compute how much the {what} values {_js(xs)} {unit} belong to the fuzzy sets {names[0]}, {names[1]} and {names[2]}, with {names[1]} between {a} and {c} and its peak at {b}.", f"Write membership functions for the {what} ({names[0]}, {names[1]}, {names[2]}; corners {a}, {b}, {c}) and test {_js(xs)}.", "Write fuzzy membership functions in C."], "stdio.h",
+            [f"Let {names[0]} fall from 1 to 0 between {a} and {b}.", f"Let {names[1]} rise until {b} and fall until {c}.", f"Let {names[2]} rise between {b} and {c}.", "Print the three degrees of each value."], code,
+            f"A yes or no rule would switch at one exact number, although nobody feels a sharp border. A fuzzy set gives a degree between 0 and 1 instead. The value {x0} is {names[0]} to {w0[0]:.2f}, {names[1]} to {w0[1]:.2f} and {names[2]} to {w0[2]:.2f}. The shapes overlap so that the three degrees always add up to 1, which makes later results change smoothly. A degree is not a probability: it says how well a word fits, not how often something happens.", "", "".join(f"{x}: {names[0]} {p:.2f}, {names[1]} {q:.2f}, {names[2]} {r:.2f}\n" for x, (p, q, r) in zip(xs, v)))
+
+
+def fz_ops(R):
+    n = R.randint(3, 5)
+    items = R.sample(["apple", "stone", "pillow", "brick", "feather", "book", "bottle", "coat"], n)
+    a, b = [R.randint(0, 10) / 10 for _ in items], [R.randint(0, 10) / 10 for _ in items]
+    p, q = R.choice([("heavy", "large"), ("cheap", "useful"), ("light", "soft"), ("old", "rare")])
+    code = _put(r'''int main(void) {
+    static const char *item[] = {@items@};
+    const double a[] = {@a@};                 /* how @p@ */
+    const double b[] = {@b@};                 /* how @q@ */
+    for (int i = 0; i < (int)(sizeof a / sizeof a[0]); i++) {
+        double both = a[i] < b[i] ? a[i] : b[i];        /* AND: the smaller degree */
+        double any = a[i] > b[i] ? a[i] : b[i];         /* OR: the larger degree */
+        printf("%s: and %.1f, or %.1f, not @p@ %.1f\n", item[i], both, any, 1 - a[i]);
+    }
+    return 0;
+}
+''', items=", ".join(f'"{x}"' for x in items), a=_js(a), b=_js(b), p=p, q=q)
+    return ([f"Combine the fuzzy degrees for {p} ({_js(a)}) and {q} ({_js(b)}) of {', '.join(items)} with AND, OR and NOT.", f"Compute fuzzy AND, OR and NOT for the sets {p} and {q}: {', '.join(f'{x} {y} and {z}' for x, y, z in zip(items, a, b))}.", "Write fuzzy AND, OR and NOT in C."], "stdio.h",
+            ["Use the smaller degree for AND.", "Use the larger degree for OR.", "Subtract from 1 for NOT."], code,
+            f'The {items[0]} is {p} to {a[0]} and {q} to {b[0]}. "Both" can only be as true as the weaker part, so AND gives {min(a[0], b[0])}, and OR gives {max(a[0], b[0])}. With degrees of only 0 and 1 the three rules are ordinary logic. In between something new happens: a thing can be {p} and not {p} at the same time to some degree. Multiplying the degrees is another common choice for AND.', "", "".join(f"{x}: and {min(c, d):.1f}, or {max(c, d):.1f}, not {p} {1 - c:.1f}\n" for x, c, d in zip(items, a, b)))
+
+
+def _device(R):
+    """Two inputs, three speeds: (name, input 1, input 2, output, corners, levels, words)."""
+    return R.choice([
+        ("fan", ("temperature", "degrees", 18, 30, "cool", "warm"), ("humidity", "%", 40, 80, "dry", "damp"), ("fan speed", "%", 10, 50, 100)),
+        ("washing machine", ("load", "kg", 1, 7, "small", "large"), ("dirt", "%", 20, 80, "light", "heavy"), ("washing time", "min", 20, 50, 90)),
+        ("room heater", ("temperature gap", "degrees", 1, 6, "small", "large"), ("window draft", "%", 10, 60, "weak", "strong"), ("heating power", "%", 5, 45, 95)),
+        ("vacuum robot", ("dust", "%", 10, 70, "little", "much"), ("carpet height", "mm", 2, 14, "flat", "deep"), ("suction", "%", 20, 60, 100)),
+        ("garden pump", ("soil dryness", "%", 20, 70, "moist", "dry"), ("air temperature", "degrees", 15, 35, "mild", "hot"), ("watering time", "min", 0, 10, 25)),
+        ("screen", ("daylight", "%", 10, 80, "dim", "bright"), ("battery", "%", 15, 60, "low", "full"), ("backlight", "%", 20, 50, 95))])
+
+
+def fh_rules(R):
+    name, A, B, O = _device(R)
+    x, y = R.randint(A[2] - 1, A[3] + 1), R.randint(B[2] - 3, B[3] + 3)
+    la, lb = _fall(x, A[2], A[3]), _fall(y, B[2], B[3])
+    w = [min(la, lb), max(min(la, 1 - lb), min(1 - la, lb)), min(1 - la, 1 - lb)]
+    s = w[0] + w[1] + w[2]
+    out = (w[0] * O[2] + w[1] * O[3] + w[2] * O[4]) / s
+    if _fnear(w, 2) or _fnear([out], 1):
+        return None
+    code = _put(r'''@ramp@
+double smaller(double a, double b) {
+    return a < b ? a : b;
+}
+
+int main(void) {
+    const double x = @x@, y = @y@;                      /* simulated sensors: @an@, @bn@ */
+    double low_x = falling(x, @a1@, @a2@), high_x = 1 - low_x;
+    double low_y = falling(y, @b1@, @b2@), high_y = 1 - low_y;
+    double weak = smaller(low_x, low_y);            /* both low */
+    double p = smaller(low_x, high_y), q = smaller(high_x, low_y);
+    double medium = p > q ? p : q;                  /* one of them high */
+    double strong = smaller(high_x, high_y);        /* both high */
+    double out = (weak * @o0@ + medium * @o1@ + strong * @o2@) / (weak + medium + strong);
+    printf("rules: %.2f %.2f %.2f\n@on@ %.1f @ou@\n", weak, medium, strong, out);
+    return 0;
+}
+''', ramp=_RAMP, x=x, y=y, an=f"{A[0]} in {A[1]}", bn=f"{B[0]} in {B[1]}", a1=A[2], a2=A[3], b1=B[2], b2=B[3], o0=O[2], o1=O[3], o2=O[4], on=O[0], ou="%%" if O[1] == "%" else O[1])
+    k = max(range(3), key=lambda i: w[i])
+    return ([f"Control a simulated {name} with fuzzy rules. Inputs: {A[0]} {x} {A[1]} ({A[4]} below {A[2]}, {A[5]} above {A[3]}) and {B[0]} {y} {B[1]} ({B[4]} below {B[2]}, {B[5]} above {B[3]}). Output: {O[0]} of {O[2]}, {O[3]} or {O[4]} {O[1]}.", f"Compute the {O[0]} of a {name} from {A[0]} {x} and {B[0]} {y} with fuzzy logic (levels {O[2]}, {O[3]}, {O[4]} {O[1]}).", f"Write a fuzzy controller for a {name} in C."], "stdio.h",
+            [f"Turn both inputs into degrees of {A[4]} or {A[5]} and {B[4]} or {B[5]}.", "Use the smaller degree when a rule needs two conditions.", "Let each rule vote for its level.", "Average the levels with the degrees as weights."], code,
+            f"Three rules cover all cases: both inputs low gives {O[2]}, one high gives {O[3]}, and both high gives {O[4]} {O[1]}. A {A[0]} of {x} is {A[5]} to {1 - la:.2f}, and a {B[0]} of {y} is {B[5]} to {1 - lb:.2f}. The {['first', 'second', 'third'][k]} rule fits best with {w[k]:.2f}, and the weighted average of all levels is {out:.1f} {O[1]}. A small change of an input changes the output only a little, so the device does not jump between steps.", "", f"rules: {w[0]:.2f} {w[1]:.2f} {w[2]:.2f}\n{O[0]} {out:.1f} {O[1]}\n")
+
+
+def fz_centroid(R):
+    x = R.randint(5, 95)
+    low, high = _fall(x, 20, 80), 1 - _fall(x, 20, 80)
+    num = den = 0.0
+    peak = R.choice([(0, 25, 50), (0, 30, 60), (10, 30, 50)])
+    peak2 = R.choice([(50, 75, 100), (40, 70, 100), (50, 70, 90)])
+    st = R.choice([5, 10])
+    for o in range(0, 101, st):
+        m = max(min(low, _tri(o, *peak)), min(high, _tri(o, *peak2)))
+        num += o * m
+        den += m
+    if den < 0.1 or _fnear([num / den, low, high], 2):
+        return None
+    code = _put(r'''@ramp@
+@tri@
+int main(void) {
+    const double input = @x@;
+    double low = falling(input, 20, 80), high = 1 - low;
+    double sum = 0, weight = 0;
+    for (int out = 0; out <= 100; out += @st@) {
+        double a = triangle(out, @p@), b = triangle(out, @q@);
+        a = a < low ? a : low;                      /* cut each shape at the degree of its rule */
+        b = b < high ? b : high;
+        double m = a > b ? a : b;                   /* join the two shapes */
+        sum += out * m;
+        weight += m;
+    }
+    printf("low %.2f, high %.2f, output %.2f\n", low, high, sum / weight);
+    return 0;
+}
+''', ramp=_RAMP, tri=_TRI, x=x, st=st, p=_js(peak), q=_js(peak2))
+    return ([f"Compute a fuzzy output with the center of gravity. Input {x} is low below 20 and high above 80; low gives the triangle ({_js(peak)}), high the triangle ({_js(peak2)}). Sample every {st} units.", f"Defuzzify two rules with the centroid method for the input {x}, output shapes ({_js(peak)}) and ({_js(peak2)}), step {st}.", "Write centroid defuzzification in C."], "stdio.h",
+            ["Compute the degrees of low and high.", "Cut each output triangle at the degree of its rule.", "Join the shapes with the larger value.", "Compute the balance point of the area."], code,
+            f"The input is low to {low:.2f} and high to {high:.2f}, so both rules speak, one louder than the other. Cutting the triangles at these heights and joining them gives one shape, and its balance point {num / den:.2f} is the output. A finer step than {st} units would be more exact but slower. Small controllers often replace the shapes by single numbers, because a weighted average needs far less work.", "", f"low {low:.2f}, high {high:.2f}, output {num / den:.2f}\n")
+
+
+def fh_loop(R):
+    heat = R.random() < 0.5
+    t = R.randint(8, 15) if heat else R.randint(28, 36)
+    goal, n = R.choice([20, 21, 22]), R.randint(5, 8)
+    k, loss, env = R.choice([0.03, 0.04, 0.05]), 0.1, 5 if heat else 38
+    x, out = float(t), ""
+    for i in range(1, n + 1):
+        e = goal - x if heat else x - goal
+        big = 1 - _fall(e, 1, 6)
+        small = 0.0 if e <= 0 else (1 - big if e >= 1 else e * (1 - big))
+        s = big + small
+        p = (big * 100 + small * 40)
+        duty = int(p * 255 / 100 + 0.5)
+        x += (k * p if heat else -k * p) + loss * (env - x)
+        if _fnear([x, p], 1) or abs(p * 255 / 100 + 0.5 - round(p * 255 / 100 + 0.5)) < 1e-6:
+            return None
+        out += f"minute {i}: power {p:.1f}%, PWM {duty}, {x:.1f} degrees\n"
+    code = _put(r'''@ramp@
+static uint8_t pwm_register;                        /* simulated timer register, 0 to 255 */
+
+int main(void) {
+    double t = @t@;                                  /* room temperature */
+    for (int minute = 1; minute <= @n@; minute++) {
+        double gap = @gap@;
+        double large = 1 - falling(gap, 1, 6);
+        double small = gap <= 0 ? 0 : (gap < 1 ? gap : 1) * (1 - large);
+        double power = large * 100 + small * 40;    /* large gap: full power, small gap: 40% */
+        pwm_register = (uint8_t)(power * 255 / 100 + 0.5);
+        t += @k@ * power + @loss@ * (@env@ - t);        /* simulated room: device and outside air */
+        printf("minute %d: power %.1f%%, PWM %u, %.1f degrees\n", minute, power, (unsigned)pwm_register, t);
+    }
+    return 0;
+}
+''', ramp=_RAMP, t=t, n=n, gap=f"{goal} - t" if heat else f"t - {goal}", k=k if heat else f"-{k}", loss=loss, env=env)
+    d = "heater" if heat else "air cooler"
+    return ([f"Simulate a fuzzy {d} for {n} minutes that brings a room from {t} to about {goal} degrees and writes its power to an 8-bit PWM register.", f"Control {'a heater' if heat else 'an air cooler'} with fuzzy logic and PWM: start {t} degrees, goal {goal}, {n} minutes, outside {env}.", f"Write a fuzzy {d} controller with PWM output in C."], "stdio.h stdint.h",
+            ["Measure the gap to the goal.", "Compute how much it is small and how much it is large.", "Mix 40% and 100% power with these degrees.", "Scale to 0 to 255 for the PWM register and simulate the room."], code,
+            f"A simple switch would jump between off and full power. Here the power falls smoothly as the gap closes, so the room comes to rest instead of swinging. After {n} minutes it has {x:.1f} degrees. " + (f"It stays a little {'below' if heat else 'above'} the goal, because some power is always needed against the outside air, and that power needs a gap. " if (x < goal if heat else x > goal) else "") + "PWM switches the device on and off very quickly, and the share of on time is the register value divided by 255.", "", out)
+
+
+def fh_brake(R):
+    d, v = R.randint(10, 90), R.randint(10, 60)
+    near, fast = _fall(d, 20, 80), 1 - _fall(v, 15, 50)
+    r = [min(near, fast), min(near, 1 - fast), min(1 - near, fast), min(1 - near, 1 - fast)]
+    lv = [100, 50, 30, 0]
+    s = sum(r[1:], r[0])
+    b = (r[0] * 100 + r[1] * 50 + r[2] * 30 + r[3] * 0) / s
+    if _fnear(r, 2) or _fnear([b], 1):
+        return None
+    code = _put(r'''@ramp@
+int main(void) {
+    static const char *when[4] = {"near and fast", "near and slow", "far and fast", "far and slow"};
+    static const double brake[4] = {100, 50, 30, 0};        /* percent, one level per rule */
+    const double distance = @d@, speed = @v@;           /* simulated sensors: cm and cm/s */
+    double near = falling(distance, 20, 80), fast = 1 - falling(speed, 15, 50);
+    double sum = 0, weight = 0;
+    for (int i = 0; i < 4; i++) {
+        double a = i < 2 ? near : 1 - near, b = i % 2 == 0 ? fast : 1 - fast;
+        double degree = a < b ? a : b;
+        printf("%s: %.2f\n", when[i], degree);
+        sum += degree * brake[i];
+        weight += degree;
+    }
+    printf("brake %.1f%%\n", sum / weight);
+    return 0;
+}
+''', ramp=_RAMP, d=d, v=v)
+    k = max(range(4), key=lambda i: r[i])
+    return ([f"Compute the braking of a small toy robot with four fuzzy rules for a distance of {d} cm and a speed of {v} cm/s (near below 20 and far above 80 cm, slow below 15 and fast above 50 cm/s).", f"How hard should a simulated robot brake at {d} cm and {v} cm/s? Use fuzzy rules.", "Write a fuzzy brake for a small robot in C."], "stdio.h",
+            ["Compute how near the obstacle is and how fast the robot drives.", "Rate each of the four rules with the smaller degree.", "Average the brake levels with these degrees."], code,
+            f"The obstacle is near to {near:.2f}, and the robot is fast to {fast:.2f}. The strongest rule is \"{['near and fast', 'near and slow', 'far and fast', 'far and slow'][k]}\" with {r[k]:.2f}. All rules together give {b:.1f}%. The rules are easy to read and to change, which is the main advantage of fuzzy control. For a real vehicle that would not be enough: safety needs tested hardware, and a hard emergency stop that does not depend on any average.", "", "".join(f"{n}: {q:.2f}\n" for n, q in zip(["near and fast", "near and slow", "far and fast", "far and slow"], r)) + f"brake {b:.1f}%\n")
+
+
+def fh_fixed(R):
+    a = R.choice([10, 20, 30])
+    b = a + R.choice([10, 20, 25, 40, 50])
+    xs = sorted(R.sample(range(a - 5, b + 6), R.randint(3, 5)))
+    lo, hi = R.choice([(50, 200), (0, 255), (30, 180), (100, 250)])
+    f = lambda x: 255 if x <= a else 0 if x >= b else (b - x) * 255 // (b - a)
+    g = lambda x: (f(x) * lo + (255 - f(x)) * hi) // 255
+    code = _put(r'''uint8_t low_degree(int x) {                         /* 0 to 255 stands for 0 to 1 */
+    if (x <= @a@) {
+        return 255;
+    }
+    return x >= @b@ ? 0 : (uint8_t)((@b@ - x) * 255 / (@b@ - @a@));
+}
+
+int main(void) {
+    const int sensor[] = {@x@};
+    for (int i = 0; i < (int)(sizeof sensor / sizeof sensor[0]); i++) {
+        int low = low_degree(sensor[i]), high = 255 - low;
+        int motor = (low * @lo@ + high * @hi@) / 255;     /* the two degrees always add up to 255 */
+        printf("%d: low %d, high %d, motor %d\n", sensor[i], low, high, motor);
+    }
+    return 0;
+}
+''', a=a, b=b, x=_js(xs), lo=lo, hi=hi)
+    return ([f"Write a fuzzy motor control without floating point: sensor values {_js(xs)}, low until {a}, high from {b}, motor {lo} for low and {hi} for high.", f"Compute fuzzy degrees as bytes for {_js(xs)} (corners {a} and {b}) and mix the motor values {lo} and {hi}.", "Write integer fuzzy logic for a microcontroller in C."], "stdio.h stdint.h",
+            ["Store a degree as a byte from 0 to 255.", "Multiply before dividing to keep precision.", "Mix the two motor values by the degrees."], code,
+            f"Many small microcontrollers have no floating point hardware, and whole numbers are faster and smaller there. Between {a} and {b} the degree of low falls from 255 to 0. For the sensor value {xs[1]} it is {f(xs[1])}, so the motor gets {g(xs[1])}. Because the two degrees always add up to 255, the division is always the same and can never be by zero. The products need more than a byte, so they are computed as int.", "", "".join(f"{x}: low {f(x)}, high {255 - f(x)}, motor {g(x)}\n" for x in xs))
+
+
+# ----- reinforcement learning beyond the existing Q-learning, value iteration and bandits
+def rl_returns(R):
+    r = [R.choice([0, 0, 1, -1, 2, 5, 10]) for _ in range(R.randint(4, 6))]
+    g = R.choice([0.5, 0.8, 0.9, 1.0])
+    G, v = 0.0, []
+    for x in reversed(r):
+        G = x + g * G
+        v.append(G)
+    v.reverse()
+    if not any(r) or _fnear(v, 3) or any(1e-9 < abs(q) < 6e-4 for q in v):
+        return None
+    code = _put(r'''int main(void) {
+    const double reward[] = {@r@}, gamma = @g@;
+    const int n = sizeof reward / sizeof reward[0];
+    double back[sizeof reward / sizeof reward[0]], sum = 0;
+    for (int t = n - 1; t >= 0; t--) {              /* the future is already summed up */
+        sum = reward[t] + gamma * sum;
+        back[t] = sum;
+    }
+    for (int t = 0; t < n; t++) {
+        printf("step %d: %.3f\n", t, back[t]);
+    }
+    return 0;
+}
+''', r=_js(r), g=g)
+    return ([f"Compute the discounted return of every step for the rewards {_js(r)} with the discount {g}.", f"Print the return from each step of an episode with the rewards {_js(r)} (gamma {g}).", "Compute discounted returns in C."], "stdio.h",
+            ["Start behind the last step with 0.", "Go backwards.", "Add the reward to the discounted sum of what follows."], code,
+            f"The return of a step is its reward plus everything that comes later, where each further step counts {g:g} times as much. Going backwards needs one multiplication per step instead of adding up the future again and again. The first step is worth {v[0]:.3f}. " + ("With a discount of 1 all rewards count the same, no matter when they come." if g == 1 else "A smaller discount makes the learner care more about quick rewards."), "", "".join(f"step {t}: {q:.3f}\n" for t, q in enumerate(v)))
+
+
+def rl_sarsa(R):
+    alpha, gamma = R.choice([0.1, 0.2, 0.5]), R.choice([0.9, 0.8, 1.0])
+    q0, r = round(R.uniform(-2, 5), 1), R.choice([-1, 0, 1, 5, -5])
+    nq = [round(R.uniform(-2, 8), 1) for _ in range(3)]
+    a = R.randrange(3)
+    b = max(range(3), key=lambda i: nq[i])
+    if a == b or len(set(nq)) < 3:
+        return None
+    s, l = q0 + alpha * (r + gamma * nq[a] - q0), q0 + alpha * (r + gamma * nq[b] - q0)
+    if _fnear([s, l], 3) or min(abs(s), abs(l)) < 1e-3:
+        return None
+    code = _put(r'''int main(void) {
+    const double old = @q@, reward = @r@, next[3] = {@n@};      /* values of the next state */
+    const int chosen = @a@;                            /* action the agent really takes next */
+    const double alpha = @al@, gamma = @ga@;
+    double best = next[0];
+    for (int i = 1; i < 3; i++) {
+        best = next[i] > best ? next[i] : best;
+    }
+    printf("SARSA %.3f\n", old + alpha * (reward + gamma * next[chosen] - old));
+    printf("Q-learning %.3f\n", old + alpha * (reward + gamma * best - old));
+    return 0;
+}
+''', q=q0, r=r, n=_js(nq), a=a, al=alpha, ga=gamma)
+    return ([f"Compare one update of SARSA and Q-learning. Old value {q0}, reward {r}, values of the next state {_js(nq)}, next action {a}, alpha {alpha}, gamma {gamma}.", f"Compute the new value by SARSA and by Q-learning for the old value {q0}, reward {r}, next values {_js(nq)} and chosen action {a} (alpha {alpha}, gamma {gamma}).", "Compare SARSA and Q-learning updates in C."], "stdio.h",
+            ["Take the value of the action that is really chosen next for SARSA.", "Take the best next value for Q-learning.", "Move the old value by alpha toward reward plus discounted next value."], code,
+            f"Both methods move the old value {q0} a step of {alpha} toward a target. SARSA uses the action it really takes next, worth {nq[a]}, and gets {s:.3f}. Q-learning assumes the best one, worth {nq[b]}, and gets {l:.3f}. So SARSA learns the value of its own behavior, including its random moves, and becomes careful near danger, while Q-learning learns the best behavior even while it still explores.", "", f"SARSA {s:.3f}\nQ-learning {l:.3f}\n")
+
+
+def rl_policy(R):
+    pay = R.sample([0.2, 0.3, 0.5, 0.6, 0.8, 0.9], 2)
+    if abs(pay[0] - pay[1]) < 0.25:
+        return None
+    n, lr, seed = R.choice([500, 1000, 2000]), R.choice([0.1, 0.2]), R.randint(1, 9999)
+    s, th, tot = seed, 0.0, 0
+    def u():
+        nonlocal s
+        s = (s * 1664525 + 1013904223) & 0xFFFFFFFF
+        return (s >> 16) / 65536.0
+    for _ in range(n):
+        p = 1 / (1 + math.exp(-th))
+        a = 1 if u() < p else 0
+        r = 1 if u() < pay[a] else 0
+        tot += r
+        th += lr * r * (a - p)
+    p = 1 / (1 + math.exp(-th))
+    b = pay.index(max(pay))
+    if _fnear([p], 2) or abs(p * 100 % 1 - 0.5) < 0.01 or (p > 0.5) != (b == 1):
+        return None
+    code = _put(r'''static uint32_t state = @seed@;
+
+double uniform(void) {
+    state = state * 1664525u + 1013904223u;
+    return (state >> 16) / 65536.0;
+}
+
+int main(void) {
+    const double pays[2] = {@pay@};               /* chance of a reward, unknown to the learner */
+    double theta = 0;                               /* preference for machine 1 */
+    int total = 0;
+    for (int i = 0; i < @n@; i++) {
+        double p = 1 / (1 + exp(-theta));
+        int action = uniform() < p;
+        int reward = uniform() < pays[action];
+        total += reward;
+        theta += @lr@ * reward * (action - p);       /* make a rewarded action more likely */
+    }
+    printf("machine 1 with probability %.2f, %d rewards\n", 1 / (1 + exp(-theta)), total);
+    return 0;
+}
+''', seed=seed, pay=_js(pay), n=n, lr=lr)
+    return ([f"Learn which of two machines with the reward chances {pay[0]} and {pay[1]} is better, using a policy gradient ({n} tries, rate {lr}, seed {seed}).", f"Train a two-armed bandit policy directly with gradient steps: chances {pay[0]} and {pay[1]}, {n} tries, rate {lr}, seed {seed}.", "Write a policy gradient learner for two actions in C."], "stdio.h stdint.h math.h",
+            ["Turn one number into the probability of machine 1.", "Choose a machine at random with this probability.", "After a reward, move the number toward the chosen action.", "Repeat and print the final probability."], code,
+            f"The learner never estimates how much a machine pays. It changes its behavior directly: an action followed by a reward becomes more likely. Machine {b} pays more often, so its probability grows, and at the end machine 1 is chosen with {p:.2f}. It collected {tot} rewards in {n} tries, and pure guessing would give about {n * sum(pay) / 2:.0f}. The step is larger for unlikely actions, which makes up for the fact that they are tried less often.", "", f"machine 1 with probability {p:.2f}, {tot} rewards\n")
+
+
+def rl_td(R):
+    n, eps = R.randint(3, 5), R.choice([500, 1000, 2000])
+    al, seed = R.choice([0.05, 0.1]), R.randint(1, 9999)
+    v, s = [0.0] + [0.5] * n + [0.0], seed
+    for _ in range(eps):
+        i = (n + 1) // 2
+        while 0 < i <= n:
+            s = (s * 1664525 + 1013904223) & 0xFFFFFFFF
+            j = i + 1 if s >> 31 else i - 1
+            r = 1 if j == n + 1 else 0
+            v[i] += al * (r + v[j] - v[i])
+            i = j
+    x = v[1:n + 1]
+    if _fnear(x, 2) or any(abs(q * 100 % 1 - 0.5) < 0.005 for q in x):
+        return None
+    code = _put(r'''#define N @n@                                         /* places between the two ends */
+
+int main(void) {
+    double value[N + 2];
+    uint32_t state = @seed@;
+    for (int i = 0; i < N + 2; i++) {
+        value[i] = i > 0 && i <= N ? 0.5 : 0;       /* the ends stay at 0 */
+    }
+    for (int episode = 0; episode < @eps@; episode++) {
+        int at = (N + 1) / 2;
+        while (at > 0 && at <= N) {
+            state = state * 1664525u + 1013904223u;
+            int next = state >> 31 ? at + 1 : at - 1;
+            int reward = next == N + 1;             /* only the right end pays */
+            value[at] += @al@ * (reward + value[next] - value[at]);
+            at = next;
+        }
+    }
+    for (int i = 1; i <= N; i++) {
+        printf("%.2f learned, %.2f exact\n", value[i], (double)i / (N + 1));
+    }
+    return 0;
+}
+''', n=n, seed=seed, eps=eps, al=al)
+    if _fnear([i / (n + 1) for i in range(1, n + 1)], 2):
+        return None
+    return ([f"Learn the values of a random walk with {n} places by temporal difference learning ({eps} episodes, alpha {al}, seed {seed}). Only the right end pays 1.", f"Estimate with TD(0) how likely a random walk over {n} places ends at the right side ({eps} episodes, alpha {al}, seed {seed}).", "Write temporal difference learning for a random walk in C."], "stdio.h stdint.h",
+            ["Start every value at 0.5.", "Walk left or right at random.", "After each step, move the value toward reward plus the value of the next place.", "Compare with the exact chance."], code,
+            f"The value of a place is the chance to end at the right side, which is i / {n + 1} for place i. Temporal difference learning does not wait for the end of the walk: each step already corrects the value with that of the neighbor. The results come close to the exact values but keep moving a little, because alpha stays at {al} and every walk is random. A smaller alpha would be calmer but slower.", "", "".join(f"{q:.2f} learned, {i / (n + 1):.2f} exact\n" for i, q in enumerate(x, 1)))
+
+
+FUZZY_KINDS = [(fz_member, 6), (fz_ops, 5), (fh_rules, 9), (fz_centroid, 4), (fh_loop, 5), (fh_brake, 5), (fh_fixed, 5), (rl_returns, 4), (rl_sarsa, 4), (rl_policy, 3), (rl_td, 3)]
+
+FUZZY_QA = [   # (wordings, the last one kept for the test; answer; entries for ask_wordings())
+    (["What is fuzzy logic?", "How does fuzzy logic differ from yes or no logic?", "What are degrees of truth?"],
+     "Fuzzy logic works with degrees of truth between 0 and 1 instead of only true and false. A room can be warm to 0.7 and cool to 0.3 at the same time. Rules written in everyday words can then be computed, and the result changes smoothly instead of jumping at a limit. It suits control tasks that people can describe but not easily put into a formula.",
+     "@N fuzzy logic // a degree of truth @D fuzzy logic ~ Boolean logic @V write fuzzy logic in C"),
+    (["What is a membership function?", "Which shapes do membership functions have?", "How do I describe the word warm for a computer?"],
+     "A membership function says how well a value fits a word, from 0 to 1. Triangles and trapezoids are common, because they need only a few numbers: where the set starts, where it is full and where it ends. Neighboring sets should overlap, so that a value slides from one word into the next.",
+     "@N a membership function // a fuzzy set @V write a membership function in C"),
+    (["How does a fuzzy controller work?", "What are the steps of fuzzy control?", "What is defuzzification?"],
+     "A fuzzy controller works in three steps. First the sensor values become degrees of words such as warm or damp. Then every rule is rated, for example with the smaller degree of its two conditions. At last the results are combined into one number, called defuzzification, often as a weighted average of the levels of all rules.",
+     "@N a fuzzy controller // defuzzification @D fuzzification ~ defuzzification @V write a fuzzy controller in C"),
+    (["Is a fuzzy degree a probability?", "What is the difference between fuzzy logic and probability?", "Does 0.7 warm mean a 70% chance?"],
+     "No. A probability says how likely something is to happen, and afterwards it has happened or not. A fuzzy degree says how well a word fits something that is already known. A room with 24 degrees can be warm to 0.7: nothing about it is uncertain, only the word has soft borders.",
+     "@N the meaning of a fuzzy degree @D a fuzzy degree ~ a probability"),
+    (["How are AND and OR computed in fuzzy logic?", "Why is the minimum used for a fuzzy AND?", "How does NOT work with degrees?"],
+     "The usual choice is the smaller degree for AND, the larger one for OR and 1 minus the degree for NOT. With degrees of only 0 and 1 this gives ordinary logic. A condition with AND can only be as true as its weakest part. Multiplying the degrees is another option for AND and reacts to both parts.",
+     "@N a fuzzy AND // a fuzzy OR @V write fuzzy AND and OR in C"),
+    (["Why is fuzzy logic used in household devices?", "How can a washing machine use fuzzy logic?", "What are the advantages of fuzzy control?"],
+     "Household devices must react to things like a rather full drum or slightly dirty water, and people can state good rules for that in words. Fuzzy control turns such rules into smooth settings of time, speed or power. It needs little memory and no exact model of the device. A drawback is that the rules and shapes must be tuned by trying.",
+     "@N fuzzy control in household devices @D fuzzy control ~ on-off control // fuzzy control ~ PID control @V control a fan with fuzzy logic in C"),
+    (["Can fuzzy logic run without floating point?", "How do I write fuzzy logic for a small microcontroller?", "How are degrees stored in a byte?"],
+     "Yes. Store a degree as a byte, where 0 means 0 and 255 means 1. Multiply before you divide, and use int for the products, because they do not fit into a byte. The smaller degree and the larger degree work as before, and NOT is 255 minus the value. That is fast and small enough for simple chips.",
+     "@N integer fuzzy logic @V write fuzzy logic without floating point"),
+    (["What is the difference between SARSA and Q-learning?", "Why is SARSA more careful?", "What does on-policy mean?"],
+     "Both improve a table of action values step by step. SARSA uses the action that the agent really takes next, so it learns the value of its own behavior, including random moves. Q-learning uses the best next action, whatever the agent does. SARSA is therefore called on-policy and avoids risky places while it still explores. Q-learning is off-policy.",
+     "@N SARSA // on-policy learning @D SARSA ~ Q-learning // on-policy ~ off-policy @V write SARSA in C"),
+    (["What is a policy gradient?", "How can an agent learn without a value table?", "What does a policy gradient change?"],
+     "A policy gradient method changes the behavior directly. The policy gives a probability for each action. After an action, its probability is raised in proportion to the reward that followed. This works even with many or continuous actions, where a table of values would be too large. The updates are noisy, so subtracting an average reward helps.",
+     "@N a policy gradient // a policy @D a policy gradient ~ Q-learning @V write a policy gradient in C"),
+    (["What is a discounted return?", "Why are later rewards worth less?", "What does the discount factor do?"],
+     "The return adds up all rewards from a step onward, and each later one is multiplied by the discount factor once more. With 0.9, a reward ten steps away counts about a third. This prefers quick success, keeps endless tasks finite and reflects that the future is uncertain. A factor of 0 only looks at the next reward.",
+     "@N a discounted return // the discount factor @V compute discounted returns in C"),
+    (["What is temporal difference learning?", "How does an agent learn before an episode ends?", "What does TD(0) do?"],
+     "Temporal difference learning corrects a value after every step. The target is the reward plus the discounted value of the next state, and the old value moves a small part toward it. It uses one guess to improve another, so it does not have to wait for the end of an episode. Q-learning and SARSA are built on this idea.",
+     "@N temporal difference learning @D temporal difference learning ~ Monte Carlo learning @V write TD learning in C"),
+]
+
+
+def make_fuzzy(seed, tests, taken):
+    """Fuzzy logic, fuzzy device control and more reinforcement learning: (documents, test items, checks to run)."""
+    return make_area(seed, 501, "fuzzy", FUZZY_KINDS, FUZZY_QA, 2600, 110, 14, tests, taken)
+
+
+# ----------------------------------------------------------------------------- simulated embedded software for everyday devices
+# Written for this dataset. Devices, registers, sensors, limits and tables are generic and invented; nothing comes from a manufacturer.
+def _drows(xs, pad=8):
+    return ",\n".join(" " * pad + x for x in xs)
+
+
+def dv_washer(R):
+    fill, wash, rinse, spin = R.randint(2, 4), R.randint(3, 8), R.randint(1, 3), R.randint(2, 5)
+    level = R.choice([20, 25, 30])
+    per = R.choice([8, 10, 12])
+    ev = R.choice([None, "door", "leak"])
+    code = _put(r'''typedef enum { FILL, WASH, DRAIN, SPIN, DONE, FAULT } State;
+
+int main(void) {
+    static const char *name[] = {"fill", "wash", "drain", "spin", "done", "fault"};
+    State state = FILL, last = DONE;
+    int water = 0, minutes = 0, rinses = 0, now = 0;
+    while (state != DONE && state != FAULT) {
+        if (state != last) {
+            printf("%d min: %s\n", now, name[state]);
+            last = state;
+            minutes = 0;
+        }
+        now++;
+        minutes++;
+        switch (state) {
+        case FILL:
+            water += @flow@;                            /* simulated inlet valve, liters per minute */
+            if (water >= @level@) {
+                state = WASH;
+            } else if (minutes >= 5) {
+                state = FAULT;                      /* the tap is closed or a hose leaks */
+            }
+            break;
+        case WASH:
+            if (minutes == (rinses == 0 ? @wash@ : 2)) {
+                state = DRAIN;
+            }
+            break;
+        case DRAIN:
+            water = water > 15 ? water - 15 : 0;    /* simulated pump */
+            if (water == 0) {
+                state = rinses++ < @rinse@ ? FILL : SPIN;
+            }
+            break;
+        case SPIN:
+            if (minutes == @spin@) {
+                state = DONE;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    printf("%d min: %s\n", now, name[state]);
+    return 0;
+}
+''', flow=(2 if ev == "leak" else per), level=level, wash=wash, rinse=rinse, spin=spin)
+    flow = 2 if ev == "leak" else per
+    st, last, water, mins, rn, now, out = "fill", "", 0, 0, 0, 0, ""
+    while st not in ("done", "fault"):
+        if st != last:
+            out += f"{now} min: {st}\n"
+            last, mins = st, 0
+        now += 1
+        mins += 1
+        if st == "fill":
+            water += flow
+            if water >= level:
+                st = "wash"
+            elif mins >= 5:
+                st = "fault"
+        elif st == "wash":
+            if mins == (wash if rn == 0 else 2):
+                st = "drain"
+        elif st == "drain":
+            water = max(0, water - 15)
+            if water == 0:
+                st = "spin" if rn >= rinse else "fill"
+                rn += 1
+        elif mins == spin:
+            st = "done"
+    out += f"{now} min: {st}\n"
+    return ([f"Simulate a washing machine: fill {level} liters at {flow} liters per minute, wash {wash} minutes, rinse {rinse} time{'s' if rinse > 1 else ''}, spin {spin} minutes, and stop with a fault if filling takes 5 minutes without success.", f"Write the program of a simulated washing machine as a state machine ({wash} min wash, {rinse} rinse{'s' if rinse > 1 else ''}, {spin} min spin, {level} liters at {flow} per minute).", "Write a washing machine controller as a state machine in C."], "stdio.h",
+            ["Name the states fill, wash, drain, spin, done and fault.", "Stay in a state until its condition is met.", "Go back to filling for each rinse.", "Watch the filling time."], code,
+            f"Each state only knows when it is finished and what comes next, so the program is easy to follow and to extend. A rinse is the same path as washing, only shorter, and a counter decides when to spin. " + (f"With only {flow} liters per minute the level of {level} is not reached in 5 minutes, so the machine stops with a fault instead of running dry." if out.endswith("fault\n") else f"The whole run takes {now} minutes. The time limit for filling protects against a closed tap or a leaking hose.") + " A real machine also keeps the door locked while water is inside.", "", out)
+
+
+def dv_fridge(R):
+    on, off = R.choice([(7, 4), (6, 3), (8, 5)])
+    t0, warm, cool = R.choice([5, 6, 7, 9]), R.choice([0.5, 1.0]), R.choice([1.0, 1.5, 2.0])
+    n = R.randint(8, 12)
+    door = R.randint(2, 5)
+    t, run, out, sw, mn, dc = float(t0), False, "", 0, R.choice([2, 3]), 99
+    rest = mn
+    for i in range(1, n + 1):
+        t += warm + (2 if i in (door, door + 1) else 0)
+        if run:
+            t -= cool + warm
+        rest += 1
+        if not run and t >= on and rest >= mn:
+            run, sw = True, sw + 1
+        elif run and t <= off:
+            run, rest = False, 0
+        out += f"{i}: {t:.1f} {'on' if run else 'off'}{' door' if i in (door, door + 1) else ''}\n"
+    if sw == 0:
+        return None
+    code = _put(r'''#define ON_ABOVE @on@.0                                /* degrees */
+#define OFF_BELOW @off@.0
+#define REST @mn@                                      /* steps the compressor must rest */
+
+int main(void) {
+    double t = @t0@;
+    int running = 0, rest = REST;
+    for (int step = 1; step <= @n@; step++) {
+        int door = step == @d1@ || step == @d2@;          /* simulated door switch */
+        t += @warm@ + (door ? 2 : 0);
+        if (running) {
+            t -= @cool@ + @warm@;
+        }
+        rest++;
+        if (!running && t >= ON_ABOVE && rest >= REST) {
+            running = 1;
+        } else if (running && t <= OFF_BELOW) {
+            running = 0;
+            rest = 0;
+        }
+        printf("%d: %.1f %s%s\n", step, t, running ? "on" : "off", door ? " door" : "");
+    }
+    return 0;
+}
+''', on=on, off=off, mn=mn, t0=t0, n=n, d1=door, d2=door + 1, warm=warm, cool=cool)
+    return ([f"Simulate a refrigerator for {n} steps: start {t0} degrees, compressor on at {on}, off at {off}, at least {mn} steps of rest, door open in steps {door} and {door + 1}.", f"Control the compressor of a simulated refrigerator with two limits ({on} and {off} degrees) and a rest time of {mn} steps.", "Write a refrigerator controller with hysteresis in C."], "stdio.h",
+            ["Warm up a little in every step, and more while the door is open.", f"Switch on at {on} degrees and off at {off}.", f"Wait at least {mn} steps before switching on again.", "Print the temperature and the state."], code,
+            f"With a single limit the compressor would switch all the time around it. Two limits leave a gap, called hysteresis, between {off} and {on} degrees, so it runs in longer stretches. The rest time protects the motor, because starting against high pressure is hard on it. Here it starts {'once' if sw == 1 else str(sw) + ' times'}. The open door lets warm air in, which shows in steps {door} and {door + 1}.", "", out)
+
+
+def dv_microwave(R):
+    ev = ["press 30", R.choice(["press 30", "press 10"]), "start"] + R.sample(["wait 10", "open", "wait 5", "close", "start", "wait 20", "stop"], R.randint(4, 6)) + [R.choice(["start", "wait 60"]), "wait 60"]
+    left, on, door, out = 0, False, False, ""
+    for e in ev:
+        w = e.split()
+        if w[0] == "press":
+            left += int(w[1])
+        elif e == "start":
+            on = left > 0 and not door
+        elif e == "stop":
+            left, on = (left, False) if on else (0, False)
+        elif e == "open":
+            door, on = True, False
+        elif e == "close":
+            door = False
+        else:
+            n = min(int(w[1]), left) if on else 0
+            left -= n
+            if on and left == 0:
+                on = False
+                out += f"{e}: {n} s heated, beep\n"
+                continue
+        out += f"{e}: {left} s left, {'heating' if on else 'off'}\n"
+    code = _put(r'''static int left, heating, door_open;
+
+void handle(const char *event) {
+    int n;
+    if (sscanf(event, "press %d", &n) == 1) {
+        left += n;
+    } else if (strcmp(event, "start") == 0) {
+        heating = left > 0 && !door_open;           /* never heat with an open door */
+    } else if (strcmp(event, "stop") == 0) {
+        left = heating ? left : 0;                  /* first stop pauses, second one clears */
+        heating = 0;
+    } else if (strcmp(event, "open") == 0) {
+        door_open = 1;
+        heating = 0;
+    } else if (strcmp(event, "close") == 0) {
+        door_open = 0;                              /* does not start again by itself */
+    } else if (sscanf(event, "wait %d", &n) == 1 && heating) {
+        n = n < left ? n : left;
+        left -= n;
+        if (left == 0) {
+            heating = 0;
+            printf("%s: %d s heated, beep\n", event, n);
+            return;
+        }
+    }
+    printf("%s: %d s left, %s\n", event, left, heating ? "heating" : "off");
+}
+
+int main(void) {
+    static const char *events[] = {@ev@};
+    for (int i = 0; i < (int)(sizeof events / sizeof events[0]); i++) {
+        handle(events[i]);
+    }
+    return 0;
+}
+''', ev="\n" + ",\n".join("        " + ", ".join(f'"{x}"' for x in ev[i:i + 5]) for i in range(0, len(ev), 5)) + "\n    ")
+    return ([f"Simulate the control of a microwave oven for the events {', '.join(ev)}. It must never heat with the door open.", f"Process these microwave events and print the state after each: {', '.join(ev)}.", "Write a microwave oven controller in C."], "stdio.h string.h",
+            ["Keep the time left, the heating state and the door state.", "Let every event change only these three.", "Stop heating at once when the door opens.", "Print the state after each event."], code,
+            "All safety depends on one rule: heating is only possible while the door is closed. Opening the door switches it off at once, and closing it does not start it again, because somebody may still have a hand near it. The time that is left stays, so cooking can go on after a new start. In a real oven, switches in the door also cut the power by hardware, so safety does not rest on the software alone.", "", out)
+
+
+def dv_charge(R):
+    cap, cc, full = R.choice([3000, 4000, 5000]), R.choice([1500, 2000, 2500]), 100
+    s0, st = R.randint(5, 40), R.choice([10, 15, 20])
+    hot = R.random() < 0.35
+    mah, i, out, t = s0 * cap / 100, 0, "", 0
+    lines = 0
+    while lines < 14:
+        soc = 100 * mah / cap
+        temp = 25 + (22 if hot and lines == 2 else 0) + lines
+        if soc >= 99:
+            out += f"{t} min: {soc:.0f}%, charging finished\n"
+            break
+        cur = 0 if temp > 45 else (cc if soc < 80 else cc * (100 - soc) / 20)
+        cur = max(cur, 200) if temp <= 45 else 0
+        if abs(soc % 1 - 0.5) < 1e-6 or abs(cur % 1 - 0.5) < 1e-6:
+            return None
+        out += f"{t} min: {soc:.0f}%, {cur:.0f} mA" + (", too warm, pause\n" if temp > 45 else "\n")
+        mah += cur * st / 60
+        t += st
+        lines += 1
+    else:
+        return None
+    code = _put(r'''#define CAPACITY @cap@.0                             /* mAh */
+#define FAST @cc@.0                                 /* mA */
+
+int main(void) {
+    double charge = @s0@ * CAPACITY / 100;
+    for (int step = 0, minute = 0; ; step++, minute += @st@) {
+        double percent = 100 * charge / CAPACITY;
+        int temperature = 25 + step@hot@;       /* simulated sensor */
+        double current = percent < 80 ? FAST : FAST * (100 - percent) / 20;
+        if (percent >= 99) {
+            printf("%d min: %.0f%%, charging finished\n", minute, percent);
+            break;
+        }
+        current = current < 200 ? 200 : current;
+        if (temperature > 45) {
+            current = 0;                            /* let the battery cool down first */
+        }
+        printf("%d min: %.0f%%, %.0f mA%s\n", minute, percent, current, current > 0 ? "" : ", too warm, pause");
+        charge += current * @st@ / 60;
+    }
+    return 0;
+}
+''', cap=cap, cc=cc, s0=s0, st=st, hot=" + (step == 2 ? 22 : 0)" if hot else "")
+    return ([f"Simulate charging a phone battery of {cap} mAh from {s0}% with {cc} mA, falling current above 80%, a temperature check, and one line every {st} minutes.", f"Write a battery charging simulation for a laptop or phone: {cap} mAh, start {s0}%, {cc} mA fast charge, steps of {st} minutes.", "Simulate a battery charger in C."], "stdio.h",
+            ["Compute the charge in percent.", "Use the full current below 80% and less and less above.", "Pause if the battery is too warm.", "Stop at 99%."], code,
+            f"The first part goes quickly, because the battery can take the full current. Near the end the current must fall, otherwise the voltage of the cell would rise too high, so the last 20% take unusually long: the whole charge needs {t} minutes. " + ("In the third step the sensor reports a high temperature, and the charger waits. " if hot else "") + "This is a simplified model. Real chargers use tested protection chips, because lithium batteries can catch fire when they are charged wrongly.", "", out)
+
+
+def dv_fan(R):
+    pts = [(40, 0), (55, 30), (70, 60), (85, 100)]
+    if R.random() < 0.5:
+        pts = [(45, 0), (60, 40), (75, 70), (90, 100)]
+    ts = [R.randint(35, 60)]
+    for _ in range(R.randint(5, 8)):
+        ts.append(max(30, min(95, ts[-1] + R.randint(-9, 14))))
+    h, cur, out, last = R.choice([3, 4, 5]), 0, "", -100
+    def curve(t):
+        if t <= pts[0][0]:
+            return pts[0][1]
+        for (a, p), (b, q) in zip(pts, pts[1:]):
+            if t <= b:
+                return p + (q - p) * (t - a) // (b - a)
+        return 100
+    for t in ts:
+        if t > last or t < last - h:
+            cur, last = curve(t), t
+        out += f"{t} degrees: {cur}%\n"
+    code = _put(r'''#define HYSTERESIS @h@
+
+int fan_speed(int t) {                              /* straight lines between the points of a table */
+    static const int point[][2] = {@pts@};
+    const int n = sizeof point / sizeof point[0];
+    if (t <= point[0][0]) {
+        return point[0][1];
+    }
+    for (int i = 1; i < n; i++) {
+        if (t <= point[i][0]) {
+            const int *a = point[i - 1], *b = point[i];
+            return a[1] + (b[1] - a[1]) * (t - a[0]) / (b[0] - a[0]);
+        }
+    }
+    return 100;                                     /* hotter than the table: full speed */
+}
+
+int main(void) {
+    const int temperature[] = {@ts@};
+    int used = -100, speed = 0;
+    for (int i = 0; i < (int)(sizeof temperature / sizeof temperature[0]); i++) {
+        int t = temperature[i];
+        if (t > used || t < used - HYSTERESIS) {    /* rise at once, fall only after a clear drop */
+            used = t;
+            speed = fan_speed(t);
+        }
+        printf("%d degrees: %d%%\n", t, speed);
+    }
+    return 0;
+}
+''', h=h, pts=", ".join(f"{{{a}, {b}}}" for a, b in pts), ts=_js(ts))
+    return ([f"Control a laptop fan for the temperatures {_js(ts)} with the curve {', '.join(f'{a} -> {b}%' for a, b in pts)}, and slow it down only after a drop of more than {h} degrees.", f"Compute fan speeds from a temperature curve ({', '.join(f'{a}: {b}%' for a, b in pts)}) with {h} degrees of hysteresis for {_js(ts)}.", "Write a laptop fan curve with hysteresis in C."], "stdio.h",
+            ["Store the curve as a few points.", "Compute the speed between two points on a straight line.", "Follow a rise at once.", f"Follow a fall only below {h} degrees less."], code,
+            f"A small table describes the whole curve, and the values in between are computed. The temperature of a processor jumps up and down all the time, and a fan that follows every jump is annoying. So the speed rises at once, for safety, but falls only when the temperature is more than {h} degrees lower than the one it was set for. Above the last point the fan runs at full speed.", "", out)
+
+
+def dv_keys(R):
+    m = ["123A", "456B", "789C", "*0#D"]
+    seq = []
+    for _ in range(R.randint(3, 5)):
+        seq.append((R.randrange(4), R.randrange(4), R.randint(1, 5)))
+    need = R.choice([2, 3])
+    scans = []
+    for r, c, n in seq:
+        scans += [(r, c)] * n + [(-1, -1)] * R.randint(1, 2)
+    out, cnt, last = "", 0, (-1, -1)
+    for s in scans:
+        cnt = cnt + 1 if s == last else 1
+        last = s
+        if s[0] >= 0 and cnt == need:
+            out += m[s[0]][s[1]]
+    if not out:
+        return None
+    enc = [0 if r < 0 else (r << 4 | 1 << c) for r, c in scans]
+    code = _put(r'''static const char key[4][5] = {"123A", "456B", "789C", "*0#D"};
+static const uint8_t pressed[] = {                  /* simulated: row in the high half, column bit in the low half */
+@enc@
+};
+static int scan_number;
+
+uint8_t read_columns(int row) {                     /* drive one row and read the four columns */
+    uint8_t now = pressed[scan_number];
+    return now >> 4 == row ? now & 0x0F : 0;
+}
+
+int main(void) {
+    int last = -1, same = 0;
+    for (scan_number = 0; scan_number < (int)sizeof pressed; scan_number++) {
+        int now = -1;
+        for (int row = 0; row < 4; row++) {
+            uint8_t columns = read_columns(row);
+            for (int col = 0; col < 4; col++) {
+                if (columns >> col & 1) {
+                    now = row * 4 + col;
+                }
+            }
+        }
+        same = now == last ? same + 1 : 1;
+        last = now;
+        if (now >= 0 && same == @need@) {              /* stable for @need@ scans: report it once */
+            putchar(key[now / 4][now % 4]);
+        }
+    }
+    putchar('\n');
+    return 0;
+}
+''', enc=",\n".join("    " + ", ".join(f"0x{v:02X}" for v in enc[i:i + 10]) for i in range(0, len(enc), 10)), need=need)
+    ks = ", ".join(f"{m[r][c]} for {n} scan{'s' if n > 1 else ''}" for r, c, n in seq)
+    return ([f"Scan a simulated 4 x 4 keypad and accept a key after {need} equal scans. The keys are held down like this: {ks}.", f"Read a matrix keypad with debouncing ({need} scans): {ks}.", "Scan a matrix keypad with debouncing in C."], "stdio.h stdint.h",
+            ["Drive one row after the other and read the columns.", "Work out the key from row and column.", f"Count how many scans in a row it stays the same.", f"Report it when the count reaches {need}."], code,
+            f"Sixteen keys need only eight wires, because they sit in a grid: one row is switched on, and the column that answers shows the key. Contacts bounce for a few milliseconds, so a key counts only after {need} equal scans. Since the test is for exactly {need}, a key that is held down is reported once. The accepted keys are {out}" + (", and shorter presses are ignored." if any(n < need for _, _, n in seq) else "."), "", out + "\n")
+
+
+def dv_queue(R):
+    cap = R.choice([3, 4])
+    ev, out = [], ""
+    q = [[], []]
+    drop = 0
+    nid = 0
+    for _ in range(R.randint(9, 13)):
+        if R.random() < 0.65:
+            nid += 1
+            p = int(R.random() < 0.35)
+            ev.append((1, p))
+            if len(q[p]) == cap:
+                drop += 1
+                out += f"packet {nid} dropped\n"
+            else:
+                q[p].append(nid)
+        else:
+            ev.append((0, 0))
+            k = 1 if q[1] else 0
+            if q[k]:
+                out += f"send {q[k].pop(0)}{' (urgent)' if k else ''}\n"
+            else:
+                out += "nothing to send\n"
+    out += f"waiting {len(q[1])} urgent and {len(q[0])} normal, {drop} dropped\n"
+    if nid < 5:
+        return None
+    s = "".join("n" if a and not p else "u" if a else "s" for a, p in ev)
+    code = _put(r'''#define ROOM @cap@                                      /* packets per queue */
+
+typedef struct {
+    int id[ROOM];
+    int first, count;
+} Queue;
+
+static Queue queue[2];                              /* 0: normal, 1: urgent */
+
+int put(Queue *q, int id) {
+    if (q->count == ROOM) {
+        return 0;
+    }
+    q->id[(q->first + q->count++) % ROOM] = id;
+    return 1;
+}
+
+int main(void) {
+    const char *events = "@s@";          /* n: normal packet, u: urgent packet, s: line is free */
+    int id = 0, dropped = 0;
+    for (const char *e = events; *e != '\0'; e++) {
+        if (*e != 's') {
+            if (!put(&queue[*e == 'u'], ++id)) {
+                printf("packet %d dropped\n", id);
+                dropped++;
+            }
+            continue;
+        }
+        Queue *q = queue[1].count > 0 ? &queue[1] : &queue[0];      /* urgent packets go first */
+        if (q->count == 0) {
+            puts("nothing to send");
+            continue;
+        }
+        printf("send %d%s\n", q->id[q->first], q == &queue[1] ? " (urgent)" : "");
+        q->first = (q->first + 1) % ROOM;
+        q->count--;
+    }
+    printf("waiting %d urgent and %d normal, %d dropped\n", queue[1].count, queue[0].count, dropped);
+    return 0;
+}
+''', cap=cap, s=s)
+    return ([f"Simulate the output queues of a router with room for {cap} packets each, where urgent packets go first. Events: {s} (n normal, u urgent, s send).", f"Write two packet queues with priority for a home router ({cap} places each) and run the events {s}.", "Write priority packet queues for a router in C."], "stdio.h",
+            ["Keep one ring buffer for normal and one for urgent packets.", "Drop a packet if its queue is full.", "Send from the urgent queue first.", "Count what was dropped."], code,
+            f"Packets arrive faster than the line can send them, so they wait in queues. Voice and video cannot wait long and use the urgent queue, which is always served first. A queue has a fixed size, because memory is small and very old packets are useless anyway. {drop} packet{'s were' if drop != 1 else ' was'} dropped here, and the sender notices the loss and slows down. If urgent packets never end, normal ones starve, so real routers limit their share.", "", out)
+
+
+def _ip(v):
+    return ".".join(str(v >> s & 255) for s in (24, 16, 8, 0))
+
+
+def dv_route(R):
+    a = R.randint(1, 200)
+    base = 10 << 24 | a << 16
+    rt = [(0, 0, "internet"), (base, 16, "building"), (base | R.randint(1, 250) << 8, 24, "office")]
+    sub = rt[2][0] | R.choice([0, 64, 128, 192])
+    rt.append((sub, 26, "printers"))
+    ds = [sub | R.randint(1, 62), rt[2][0] | R.randint(1, 254), base | R.randint(1, 250) << 8 | R.randint(1, 254), 192 << 24 | 168 << 16 | R.randint(1, 250) << 8 | 9]
+    R.shuffle(ds)
+    ds = ds[:R.randint(3, 4)]
+    order = list(rt)
+    R.shuffle(order)
+    out = ""
+    for d in ds:
+        n, l, nm = max((r for r in rt if (d >> (32 - r[1]) if r[1] else 0) == (r[0] >> (32 - r[1]) if r[1] else 0)), key=lambda r: r[1])
+        out += f"{_ip(d)} -> {nm} (/{l})\n"
+    f = lambda v: "ADDR({}, {}, {}, {})".format(*[v >> s & 255 for s in (24, 16, 8, 0)])
+    code = _put(r'''#define ADDR(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (d))
+
+static const struct {
+    uint32_t net;
+    int bits;                                       /* how many leading bits must match */
+    const char *port;
+} route[] = {
+@rt@
+};
+
+int main(void) {
+    const uint32_t packet[] = {
+@ds@
+    };
+    for (int p = 0; p < (int)(sizeof packet / sizeof packet[0]); p++) {
+        int best = -1;
+        for (int i = 0; i < (int)(sizeof route / sizeof route[0]); i++) {
+            uint32_t mask = route[i].bits > 0 ? 0xFFFFFFFFu << (32 - route[i].bits) : 0;
+            if ((packet[p] & mask) == route[i].net && (best < 0 || route[i].bits > route[best].bits)) {
+                best = i;                           /* the most exact route wins */
+            }
+        }
+        uint32_t a = packet[p];
+        printf("%u.%u.%u.%u -> ", (unsigned)(a >> 24), (unsigned)(a >> 16 & 255), (unsigned)(a >> 8 & 255), (unsigned)(a & 255));
+        printf("%s (/%d)\n", route[best].port, route[best].bits);
+    }
+    return 0;
+}
+''', rt=_drows([f'{{{f(n)}, {b}, "{p}"}}' for n, b, p in order], 4), ds=_drows([f(d) for d in ds]))
+    return ([f"Find the route of the packets {', '.join(map(_ip, ds))} by longest prefix match in the table {', '.join(f'{_ip(n)}/{b} {p}' for n, b, p in order)}.", f"Look up {', '.join(map(_ip, ds))} in a simulated router table: {', '.join(f'{_ip(n)}/{b} to {p}' for n, b, p in order)}.", "Write a longest prefix match for a router in C."], "stdio.h stdint.h",
+            ["Store addresses as 32-bit numbers.", "Build a mask from the prefix length.", "Compare the masked address with each network.", "Keep the match with the most bits."], code,
+            "Several routes can fit the same address, for example a building and one office in it. The longest prefix describes the smallest network, so it is the most exact and wins. The order of the table does not matter. The entry with 0 bits fits everything and catches what no other route wants, so there is always a result. Shifting a 32-bit number by 32 is not defined in C, which is why 0 bits are handled separately.", "", out)
+
+
+def dv_leases(R):
+    dev = R.sample(["laptop", "phone", "printer", "tablet", "camera", "speaker"], R.randint(4, 5))
+    n, life = 3, R.choice([10, 20, 30])
+    ev, t = [], 0
+    for _ in range(R.randint(6, 8)):
+        t += R.randint(1, life // 2 + 3)
+        ev.append((t, R.choice(dev)))
+    own, until, out = [None] * n, [0] * n, ""
+    for t, d in ev:
+        k = next((i for i in range(n) if own[i] == d), None)
+        if k is not None and until[k] > t:
+            until[k] = t + life
+            out += f"{t}: {d} keeps .{100 + k}\n"
+            continue
+        if k is None:
+            k = next((i for i in range(n) if own[i] is None), None)
+        if k is None:
+            k = next((i for i in range(n) if until[i] <= t), None)
+        if k is None:
+            out += f"{t}: {d} gets nothing, all in use\n"
+        else:
+            own[k], until[k] = d, t + life
+            out += f"{t}: {d} gets .{100 + k}\n"
+    code = _put(r'''#define ADDRESSES 3                                 /* .100 to .102 */
+#define LIFETIME @life@                                 /* minutes */
+
+static struct {
+    const char *owner;
+    int until;
+} lease[ADDRESSES];
+
+void request(int now, const char *device) {
+    int at = -1;
+    for (int i = 0; i < ADDRESSES; i++) {
+        if (lease[i].owner != NULL && strcmp(lease[i].owner, device) == 0) {
+            at = i;                                 /* the device was here before */
+        }
+    }
+    int keeps = at >= 0 && lease[at].until > now;
+    for (int i = 0; i < ADDRESSES && at < 0; i++) {
+        at = lease[i].owner == NULL ? i : -1;       /* then an address nobody ever used */
+    }
+    for (int i = 0; i < ADDRESSES && at < 0; i++) {
+        at = lease[i].until <= now ? i : -1;        /* then an expired one */
+    }
+    if (at < 0) {
+        printf("%d: %s gets nothing, all in use\n", now, device);
+        return;
+    }
+    lease[at].owner = device;
+    lease[at].until = now + LIFETIME;
+    printf("%d: %s %s .%d\n", now, device, keeps ? "keeps" : "gets", 100 + at);
+}
+
+int main(void) {
+@ev@
+    return 0;
+}
+''', life=life, ev="\n".join(f'    request({t}, "{d}");' for t, d in ev))
+    return ([f"Simulate how a home router lends 3 addresses for {life} minutes each. Requests: {', '.join(f'{d} at {t}' for t, d in ev)}.", f"Manage address leases with a lifetime of {life} minutes for the requests {', '.join(f'{d} at {t}' for t, d in ev)}.", "Write an address lease table for a router in C."], "stdio.h string.h",
+            ["Look for an earlier lease of the same device.", "Otherwise take an address that was never used.", "Otherwise take an expired one.", "Refuse if all are in use."], code,
+            f"Addresses are lent, not given away, so they come back when a device leaves without saying goodbye. A device that asks again before its {life} minutes are over keeps its address and gets more time. Preferring the old address and then unused ones means that devices usually see the same address again. " + ("One request finds nothing, because all three leases are still running." if out.count("nothing") == 1 else "Some requests find nothing, because all three leases are still running." if "nothing" in out else "Every request can be served here."), "", out)
+
+
+def dv_power(R):
+    dim, slp = R.choice([(30, 60), (20, 60), (60, 120), (15, 45)])
+    t, ev = 0, []
+    for _ in range(R.randint(3, 5)):
+        t += R.choice([5, 10, dim - 5, dim + 5, slp + 10, slp + 30])
+        ev.append((t, R.choice(["key", "key", "lid closed" if R.random() < 0.3 else "touch"])))
+    out, st, last = "0 s: on\n", "on", 0
+    lid = False
+    evd = dict(ev)
+    for s in range(1, t + slp + 1):
+        e = evd.get(s)
+        new = st
+        if e:
+            if e == "lid closed":
+                new, lid = "sleep", True
+            else:
+                new, lid, last = "on", False, s
+        elif st == "on" and s - last >= dim:
+            new = "dim"
+        elif st == "dim" and s - last >= slp:
+            new = "sleep"
+        if new != st:
+            out += f"{s} s: {new}{' (' + e + ')' if e else ''}\n"
+            st = new
+    code = _put(r'''typedef enum { ON, DIM, SLEEP } Power;
+
+int main(void) {
+    static const char *name[] = {"on", "dim", "sleep"};
+    static const struct {
+        int time;
+        const char *what;
+    } event[] = {@ev@};
+    const int events = sizeof event / sizeof event[0];
+    Power state = ON;
+    int last = 0, next = 0;                         /* time of the last input */
+    puts("0 s: on");
+    for (int now = 1; now <= event[events - 1].time + @slp@; now++) {
+        Power before = state;
+        const char *why = NULL;
+        if (next < events && event[next].time == now) {
+            why = event[next++].what;
+            state = strcmp(why, "lid closed") == 0 ? SLEEP : ON;
+            last = state == ON ? now : last;
+        } else if (state == ON && now - last >= @dim@) {
+            state = DIM;
+        } else if (state == DIM && now - last >= @slp@) {
+            state = SLEEP;
+        }
+        if (state != before && why != NULL) {
+            printf("%d s: %s (%s)\n", now, name[state], why);
+        } else if (state != before) {
+            printf("%d s: %s\n", now, name[state]);
+        }
+    }
+    return 0;
+}
+''', ev=", ".join(f'{{{a}, "{b}"}}' for a, b in ev), dim=dim, slp=slp)
+    return ([f"Simulate the power saving of a laptop: dim the screen after {dim} s without input, sleep after {slp} s, sleep at once when the lid closes. Events: {', '.join(f'{b} at {a} s' for a, b in ev)}.", f"Write a sleep and wake state machine for a phone or laptop (dim after {dim} s, sleep after {slp} s) with the events {', '.join(f'{b} at {a} s' for a, b in ev)}.", "Write a power saving state machine for a laptop in C."], "stdio.h string.h",
+            ["Remember the time of the last input.", f"Dim after {dim} s and sleep after {slp} s without input.", "Wake up at any key or touch.", "Sleep at once when the lid closes."], code,
+            f"The screen uses a large part of the battery, so it gets darker first. That also warns the user, who can stop it with one key press. After {slp} s without input the device sleeps: the memory keeps its content, and almost everything else is switched off. Both times are measured from the last input and not from the start of the dimming. Printing only the changes keeps the log short.", "", out)
+
+
+def dv_led(R):
+    pat = {"starting": "10", "connected": "1", "no signal": "1010000000", "update": "1100", "fault": "10101000"}
+    k = R.sample(list(pat), R.randint(2, 3))
+    n = R.choice([12, 16, 20])
+    out = "".join(f"{x}: {''.join('#' if pat[x][i % len(pat[x])] == '1' else '.' for i in range(n))}\n" for x in k)
+    code = _put(r'''static volatile uint8_t led_port;                   /* simulated output pin */
+
+void show(const char *status, const char *pattern) {
+    int length = (int)strlen(pattern);
+    printf("%s: ", status);
+    for (int tick = 0; tick < @n@; tick++) {         /* one tick is 100 ms */
+        if (pattern[tick % length] == '1') {
+            led_port |= 1u << 3;                    /* the light is on bit 3 */
+        } else {
+            led_port &= (uint8_t)~(1u << 3);
+        }
+        putchar(led_port & 1u << 3 ? '#' : '.');
+    }
+    putchar('\n');
+}
+
+int main(void) {
+@calls@
+    return 0;
+}
+''', n=n, calls="\n".join(f'    show("{x}", "{pat[x]}");' for x in k))
+    return ([f"Show the states {', '.join(k)} of a router with one status light, using the patterns {', '.join(pat[x] for x in k)} for {n} ticks.", f"Blink a simulated status light with the patterns {', '.join(f'{x} = {pat[x]}' for x in k)} ({n} ticks each).", "Blink a status light with patterns in C."], "stdio.h stdint.h string.h",
+            ["Describe each state by a short text of ones and zeros.", "Repeat the text with the remainder of the tick number.", "Set or clear only the bit of the light."], code,
+            "One light can show many states if each has its own rhythm. The pattern is data and not code, so a new state needs one more line. OR sets the bit of the light and AND with the inverted mask clears it, and the other seven bits of the port keep their values. A real device would advance one tick per timer interrupt instead of waiting in a loop, so it can do other work in between.", "", out)
+
+
+def dv_settings(R):
+    n = R.randint(3, 5)
+    v = [R.randint(0, 255) for _ in range(n)]
+    def crc(d):
+        c = 0
+        for x in d:
+            c ^= x
+            for _ in range(8):
+                c = (c << 1 ^ 0x07) & 255 if c & 128 else c << 1
+        return c
+    c = crc(v)
+    bad = R.random() < 0.6
+    k, bit = R.randrange(n), R.randrange(8)
+    w = list(v)
+    if bad:
+        w[k] ^= 1 << bit
+    out = f"checksum 0x{c:02X}\n" + ("settings are damaged, using defaults\n" if bad else "settings " + " ".join(map(str, v)) + "\n")
+    code = _put(r'''#define COUNT @n@
+
+static uint8_t memory[COUNT + 1];                   /* simulated memory that survives power loss */
+
+uint8_t checksum(const uint8_t *data, int n) {
+    uint8_t c = 0;
+    for (int i = 0; i < n; i++) {
+        c ^= data[i];
+        for (int bit = 0; bit < 8; bit++) {
+            c = (uint8_t)(c & 0x80 ? c << 1 ^ 0x07 : c << 1);
+        }
+    }
+    return c;
+}
+
+int main(void) {
+    const uint8_t settings[COUNT] = {@v@};
+    memcpy(memory, settings, COUNT);
+    memory[COUNT] = checksum(settings, COUNT);      /* stored behind the data */
+    printf("checksum 0x%02X\n", (unsigned)memory[COUNT]);
+@err@    if (checksum(memory, COUNT) != memory[COUNT]) {
+        puts("settings are damaged, using defaults");
+        return 0;
+    }
+    printf("settings");
+    for (int i = 0; i < COUNT; i++) {
+        printf(" %d", memory[i]);
+    }
+    printf("\n");
+    return 0;
+}
+''', n=n, v=_js(v), err=f"    memory[{k}] ^= 1u << {bit};                          /* simulate one flipped bit */\n" if bad else "")
+    return ([f"Save the device settings {_js(v)} with an 8-bit checksum (polynomial 0x07) and check them after a restart" + (f" in which bit {bit} of byte {k} flips." if bad else "."), f"Protect the settings {_js(v)} of an appliance with a CRC-8" + (f" and test it with a flipped bit {bit} in byte {k}." if bad else "."), "Store device settings with a checksum in C."], "stdio.h stdint.h string.h",
+            ["Compute a checksum over all bytes.", "Store it behind the data.", "Compute it again after the restart.", "Use defaults if the two differ."], code,
+            f"The power can fail in the middle of writing, so stored settings must never be trusted blindly. The checksum 0x{c:02X} belongs to exactly these bytes. " + (f"After bit {bit} of byte {k} has flipped, the new checksum is different, and the device falls back to safe defaults. " if bad else "Nothing changed here, so both checksums agree and the settings are used. ") + "A plain sum of the bytes would also find a single flipped bit, but not two swapped bytes. This kind of checksum finds both.", "", out)
+
+
+def dv_thermistor(R):
+    tab = R.choice([[(3000, 0), (2200, 20), (1400, 40), (800, 60), (450, 80)], [(3300, 0), (2400, 20), (1500, 40), (900, 60), (500, 80)]])
+    xs = R.sample(range(tab[-1][0] + 20, tab[0][0] - 20), R.randint(2, 4)) + ([R.choice([0, 4095])] if R.random() < 0.6 else [])
+    R.shuffle(xs)
+    out = ""
+    for x in xs:
+        if x < 50 or x > 4000:
+            out += f"{x}: sensor fault, heater off\n"
+            continue
+        for (a, p), (b, q) in zip(tab, tab[1:]):
+            if x >= b:
+                t = 10 * p + 10 * (q - p) * (a - x) // (a - b)
+                break
+        out += f"{x}: {t // 10}.{t % 10} degrees\n"
+    code = _put(r'''static const int table[][2] = {                     /* converter value, degrees; warmer gives less */
+    @tab@
+};
+
+int tenths(int adc) {                               /* temperature in tenths of a degree */
+    const int n = sizeof table / sizeof table[0];
+    int i = 1;
+    while (i < n - 1 && adc < table[i][0]) {
+        i++;
+    }
+    const int *a = table[i - 1], *b = table[i];
+    return 10 * a[1] + 10 * (b[1] - a[1]) * (a[0] - adc) / (a[0] - b[0]);
+}
+
+int main(void) {
+    const int adc[] = {@x@};               /* simulated 12-bit converter, 0 to 4095 */
+    for (int i = 0; i < (int)(sizeof adc / sizeof adc[0]); i++) {
+        if (adc[i] < 50 || adc[i] > 4000) {         /* a broken or shorted wire */
+            printf("%d: sensor fault, heater off\n", adc[i]);
+            continue;
+        }
+        int t = tenths(adc[i]);
+        printf("%d: %d.%d degrees\n", adc[i], t / 10, t % 10);
+    }
+    return 0;
+}
+''', tab=", ".join(f"{{{a}, {b}}}" for a, b in tab), x=_js(xs))
+    return ([f"Convert the converter values {_js(xs)} of a dishwasher's temperature sensor to degrees with the table {', '.join(f'{a} = {b}' for a, b in tab)}, and detect a broken sensor.", f"Read a simulated water temperature sensor with a lookup table: values {_js(xs)}, table {', '.join(f'{a}: {b}' for a, b in tab)}.", "Convert a temperature sensor value with a lookup table in C."], "stdio.h",
+            ["Reject values that no working sensor can give.", "Find the two table points around the value.", "Compute the temperature between them on a straight line.", "Work with tenths to avoid floating point."], code,
+            "The resistance of such a sensor does not follow a straight line, but between two close table points a line is good enough. Tenths of a degree in whole numbers give one decimal without floating point. Values at the very end of the range mean a broken wire or a short circuit. This check matters: without it a broken sensor would look like very cold or very hot water, and the heater might never switch off.", "", out)
+
+
+def dv_ac(R):
+    goal, t = R.choice([22, 23, 24, 25]), R.randint(26, 33)
+    kp, ki = R.choice([12, 15, 20]), R.choice([2, 3, 4])
+    n = R.randint(6, 9)
+    x, s, out = float(t), 0.0, ""
+    for i in range(1, n + 1):
+        e = x - goal
+        p = kp * e + ki * (s + e)
+        if p < 100 and p > 0:
+            s += e
+        p = max(0.0, min(100.0, p))
+        x += -0.03 * p + 0.1 * (34 - x)
+        if any(abs(abs(v) * 10 % 1 - 0.5) < 1e-6 for v in (x, p)):
+            return None
+        out += f"{i}: compressor {p:.1f}%, room {x:.1f}\n"
+    code = _put(r'''int main(void) {
+    const double goal = @goal@;
+    double room = @t@, sum = 0;                      /* sum of the errors so far */
+    for (int minute = 1; minute <= @n@; minute++) {
+        double error = room - goal;
+        double power = @kp@ * error + @ki@ * (sum + error);
+        if (power > 0 && power < 100) {
+            sum += error;                           /* stop adding while the output is at its limit */
+        }
+        power = power < 0 ? 0 : power > 100 ? 100 : power;
+        room += -0.03 * power + 0.1 * (34 - room);  /* simulated room, 34 degrees outside */
+        printf("%d: compressor %.1f%%, room %.1f\n", minute, power, room);
+    }
+    return 0;
+}
+''', goal=goal, t=t, n=n, kp=kp, ki=ki)
+    return ([f"Simulate an air conditioner with a PI controller for {n} minutes: room {t} degrees, goal {goal}, factors {kp} and {ki}, 34 degrees outside.", f"Control the compressor speed of a simulated air conditioner from {t} to {goal} degrees with proportional and integral parts ({kp}, {ki}).", "Write a PI controller for an air conditioner in C."], "stdio.h",
+            ["Compute how far the room is from the goal.", "Add a part for the error now and a part for its sum.", "Keep the power between 0 and 100%.", "Do not sum up while the power is at its limit."], code,
+            f"The first part reacts to the error right now, and alone it would stop a little above the goal, because heat keeps coming in from outside. The sum grows as long as an error remains and supplies the power that is always needed. While the compressor already runs at its limit, summing up is paused, otherwise the room would become much too cold later. After {n} minutes the room has {x:.1f} degrees.", "", out)
+
+
+def dv_bucket(R):
+    rate, cap = R.choice([1, 2, 3]), R.choice([4, 5, 6])
+    ev, t = [], 0
+    for _ in range(R.randint(6, 9)):
+        t += R.choice([0, 0, 1, 1, 2, 3])
+        ev.append((t, R.randint(1, 4)))
+    tok, last, out, dr = cap, 0, "", 0
+    for t, s in ev:
+        tok = min(cap, tok + (t - last) * rate)
+        last = t
+        if s <= tok:
+            tok -= s
+            out += f"{t} s: size {s} sent, {tok} tokens left\n"
+        else:
+            dr += 1
+            out += f"{t} s: size {s} delayed, only {tok} tokens\n"
+    if dr == 0:
+        return None
+    code = _put(r'''int main(void) {
+    const int packet[][2] = {@ev@};     /* time in seconds, size */
+    int tokens = @cap@, last = 0;                      /* the bucket starts full */
+    for (int i = 0; i < (int)(sizeof packet / sizeof packet[0]); i++) {
+        int now = packet[i][0], size = packet[i][1];
+        tokens += (now - last) * @rate@;                /* tokens drip in all the time */
+        tokens = tokens > @cap@ ? @cap@ : tokens;
+        last = now;
+        if (size <= tokens) {
+            tokens -= size;
+            printf("%d s: size %d sent, %d tokens left\n", now, size, tokens);
+        } else {
+            printf("%d s: size %d delayed, only %d tokens\n", now, size, tokens);
+        }
+    }
+    return 0;
+}
+''', ev=", ".join(f"{{{a}, {b}}}" for a, b in ev), cap=cap, rate=rate)
+    return ([f"Limit the traffic of a guest network with a token bucket of {cap} tokens that gains {rate} per second. Packets (time, size): {', '.join(f'({a}, {b})' for a, b in ev)}.", f"Write a token bucket rate limiter for a router: capacity {cap}, {rate} tokens per second, packets {', '.join(f'({a}, {b})' for a, b in ev)}.", "Write a token bucket rate limiter in C."], "stdio.h",
+            ["Add tokens for the time that has passed.", f"Never keep more than {cap}.", "Pay for each packet with tokens.", "Delay a packet if there are too few."], code,
+            f"Over a long time only {rate} unit{'s' if rate > 1 else ''} per second can pass, but after a quiet phase a short burst of up to {cap} is allowed. That suits normal use, which comes in bursts, and still stops one device from taking the whole line. No timer is needed, because the tokens are computed from the time since the last packet. {dr} packet{'s are' if dr > 1 else ' is'} delayed here.", "", out)
+
+
+DEVICES_KINDS = [(dv_washer, 6), (dv_fridge, 6), (dv_microwave, 6), (dv_charge, 5), (dv_fan, 5), (dv_keys, 5), (dv_queue, 5), (dv_route, 5), (dv_leases, 5), (dv_power, 5), (dv_led, 2), (dv_settings, 5), (dv_thermistor, 4), (dv_ac, 5), (dv_bucket, 4)]
+
+DEVICES_QA = [   # (wordings, the last one kept for the test; answer; entries for ask_wordings())
+    (["What is an embedded system?", "Which devices contain embedded systems?", "How does an embedded program differ from one on a laptop?"],
+     "An embedded system is a small computer inside a device with one main job, such as a washing machine, a refrigerator or a router. Its program reads sensors and switches motors, valves or lights, often in an endless loop. It has little memory, must react in time and has to keep working for years without help.",
+     "@N an embedded system @D an embedded system ~ a general purpose computer @V start with embedded programming in C"),
+    (["How does the program of a washing machine work?", "Why is a state machine good for appliances?", "How do I program the steps of a washing machine?"],
+     "The program is a state machine with states such as fill, wash, drain and spin. In each state it switches the right parts on and waits for a condition: a water level, a time or an empty drum. Then it goes to the next state. Time limits catch faults like a closed tap, and the door stays locked while water is inside.",
+     "@N a state machine for appliances @V write a washing machine controller in C"),
+    (["What is hysteresis?", "Why does a refrigerator use two temperature limits?", "How do I stop a compressor from switching all the time?"],
+     "Hysteresis means that switching on and switching off use different limits. A refrigerator may start cooling at 7 degrees and stop at 4. With a single limit, the compressor would switch all the time as the temperature moves around it, which wears it out. A minimum rest time between two starts protects the motor as well.",
+     "@N hysteresis // a minimum rest time @D a single limit ~ hysteresis @V write a refrigerator controller in C"),
+    (["How does a microwave stay safe when the door opens?", "What is an interlock?", "Why must safety not depend on software alone?"],
+     "Opening the door must stop the heating at once, and closing it must not start it again without a key press. Such a condition is called an interlock. In real ovens, switches in the door also cut the power directly, because software can have mistakes or hang. The program keeps the remaining time, so cooking can continue.",
+     "@N an interlock @V write a microwave controller in C"),
+    (["Why does a phone charge slowly above 80 percent?", "How is a battery charged?", "What does a battery charger check?"],
+     "At first the charger sends a constant high current. When the cell reaches its highest allowed voltage, the voltage is held and the current falls, so the last part takes long. The charger also checks the temperature and pauses if the battery is too cold or too warm. It stops when only a small current still flows.",
+     "@N battery charging // fast charging @V simulate a battery charger in C"),
+    (["How does a laptop control its fan?", "What is a fan curve?", "Why does a fan not follow every temperature change?"],
+     "A fan curve is a small table of temperatures and speeds, and the values between the points are computed on straight lines. The speed rises at once when it gets hotter, but falls only after a clear drop. Without this delay the fan would change its sound all the time. If the sensor fails, full speed is the safe choice.",
+     "@N a fan curve @V control a laptop fan in C"),
+    (["How does a matrix keypad work?", "What does debouncing mean?", "How can sixteen keys share eight wires?"],
+     "The keys sit in a grid of rows and columns. The program switches one row on and reads the columns, then does the same with the next row. A key connects its row with its column, so both numbers name it. Contacts bounce when they close, so a key counts only after several equal scans, which is called debouncing.",
+     "@N a matrix keypad // key debouncing @V scan a keypad in C"),
+    (["How does a router choose the way of a packet?", "What is longest prefix match?", "What is a default route?"],
+     "A router compares the target address with the networks in its table. Several entries can match, and the one with the most matching leading bits is used, because it describes the smallest network. An entry with zero bits matches every address and serves as the default route, usually toward the internet.",
+     "@N longest prefix match // a default route // a routing table @V write a routing table lookup in C"),
+    (["Why does a router drop packets?", "What does a packet queue do?", "Why do urgent packets have their own queue?"],
+     "Packets that arrive faster than the line can send them wait in a queue. Its size is limited, and when it is full, new packets are dropped. The sender notices the loss and slows down. Voice and video get their own queue that is served first, because late packets are useless to them. Their share must be limited, so that others still get through.",
+     "@N a packet queue // packet loss @V write a packet queue in C"),
+    (["How does a device get its network address at home?", "What is an address lease?", "Why do address leases expire?"],
+     "The router keeps a list of free addresses and lends one to each device for a certain time. The device asks again before the time is over and usually keeps the same address. If it is gone, the lease expires, and the address can be given to another device. That way a small number of addresses is enough for many visitors.",
+     "@N an address lease @V manage address leases in C"),
+    (["What is a token bucket?", "How can a router limit the speed of a device?", "Why does a rate limiter allow short bursts?"],
+     "A token bucket fills with tokens at a fixed rate up to a limit, and every packet costs tokens according to its size. If there are too few, the packet waits or is dropped. In the long run the rate is kept, but after a quiet time a short burst can pass at once. The fill level is computed from the passed time, so no timer is needed.",
+     "@N a token bucket // rate limiting @V write a rate limiter in C"),
+    (["How do devices save energy when nobody uses them?", "What is the difference between idle and sleep?", "What wakes a sleeping device?"],
+     "The program notes the time of the last input. After a while it dims the screen, later it switches most parts off and sleeps, while the memory keeps its content. A key, a touch or a timer raises an interrupt that wakes the processor. Small devices spend most of their life asleep, which lets a battery last for months.",
+     "@N sleep mode @D idle ~ sleep // sleep ~ power off @V write a sleep and wake state machine in C"),
+    (["How does a device keep its settings without power?", "Why store a checksum with the settings?", "What happens if the power fails while saving?"],
+     "Settings go into memory that keeps its content without power. If the power fails while they are written, only a part may be stored. A checksum behind the data shows this at the next start, and the device then uses safe defaults. Keeping two copies and writing them one after the other means that one is always valid.",
+     "@N a settings checksum @V store settings safely in C"),
+    (["How does an air conditioner keep a steady temperature?", "What does the integral part of a controller do?", "What is integral windup?"],
+     "A controller compares the room with the goal. The proportional part reacts to the present error, and the integral part adds up past errors and removes the last small difference. If the compressor is already at its limit, the sum must not grow further. Otherwise it takes long to shrink again and the room gets too cold, which is called windup.",
+     "@N a PI controller // integral windup @D the proportional part ~ the integral part @V write a PI controller in C"),
+    (["Why does a device check its sensors?", "What should a heater do when its sensor breaks?", "How can a program notice a broken sensor?"],
+     "A broken wire or a short circuit gives a value at the very end of the range, which no real temperature would cause. A value that jumps or never changes is suspicious too. The program must then choose the safe state: heater off, pump off, fan on. It should also show the fault, so that somebody can repair it.",
+     "@N a sensor fault // a safe state @V detect a broken sensor in C"),
+]
+
+
+def make_devices(seed, tests, taken):
+    """Simulated embedded software of everyday devices: (documents, test items, checks to run)."""
+    return make_area(seed, 511, "devices", DEVICES_KINDS, DEVICES_QA, 3000, 110, 16, tests, taken)
+
+
+# ----------------------------------------------------------------------------- robotics with simulated arms, wheels, motors and sensors
+# Written for this dataset. All robots are generic and simulated, with made-up sizes and long-published methods only.
+def _rtie(vals, d):
+    return any(abs(abs(v) * 10 ** d % 1 - 0.5) < 1e-5 for v in vals)
+
+
+def _r0(v, d):
+    """No negative zero, and no value so small that the sign could differ."""
+    return 0.0 if abs(v) < 0.5 * 10 ** -d else v
+
+
+def rb_forward(R):
+    n = R.choice([2, 2, 3])
+    L = [R.randint(5, 30) for _ in range(n)]
+    A = [R.choice(range(-90, 121, 5)) for _ in range(n)]
+    x = y = a = 0.0
+    out, vals = "", []
+    for i in range(n):
+        a += A[i]
+        x += L[i] * math.cos(a * math.pi / 180)
+        y += L[i] * math.sin(a * math.pi / 180)
+        vals += [x, y]
+        out += f"joint {i + 1}: ({_r0(x, 2):.2f}, {_r0(y, 2):.2f})\n" if i < n - 1 else f"hand: ({_r0(x, 2):.2f}, {_r0(y, 2):.2f}), direction {a:.0f} degrees\n"
+    if _rtie(vals, 2) or any(1e-9 < abs(v) < 0.006 for v in vals):
+        return None
+    code = _put(r'''#define JOINTS @n@
+
+double tidy(double v) {
+    return fabs(v) < 0.005 ? 0 : v;
+}
+
+int main(void) {
+    const double length[JOINTS] = {@L@}, angle[JOINTS] = {@A@};      /* cm and degrees */
+    double x = 0, y = 0, direction = 0;
+    for (int i = 0; i < JOINTS; i++) {
+        direction += angle[i];                      /* each joint turns everything after it */
+        x += length[i] * cos(direction * acos(-1) / 180);
+        y += length[i] * sin(direction * acos(-1) / 180);
+        if (i < JOINTS - 1) {
+            printf("joint %d: (%.2f, %.2f)\n", i + 1, tidy(x), tidy(y));
+        } else {
+            printf("hand: (%.2f, %.2f), direction %.0f degrees\n", tidy(x), tidy(y), direction);
+        }
+    }
+    return 0;
+}
+''', n=n, L=_js(L), A=_js(A))
+    return ([f"Compute where the hand of a flat robot arm is, with links of {_and(L)} cm and joint angles of {_and(A)} degrees.", f"Forward kinematics of a {n}-joint arm: link lengths {_js(L)}, angles {_js(A)} degrees.", "Write the forward kinematics of a robot arm in C."], "stdio.h math.h",
+            ["Start at the base with direction 0.", "Add the angle of each joint to the direction.", "Walk the length of the link in this direction.", "Print each joint and the hand."], code,
+            f"A joint turns the whole rest of the arm, so the angles add up along the way: the hand points to {_js(A, ' + ').replace('+ -', '- ')} = {sum(A)} degrees. Each link is then a step of its length in the current direction, split into x and y by cosine and sine. This direction of the calculation always has exactly one answer. The other way, from a wanted position to the angles, can have two answers, many or none.", "", out)
+
+
+def rb_inverse(R):
+    a, b = R.randint(8, 25), R.randint(8, 25)
+    x, y = R.randint(-30, 40), R.randint(-10, 40)
+    d2 = x * x + y * y
+    d = math.sqrt(d2)
+    if d < 1:
+        return None
+    c = (d2 - a * a - b * b) / (2 * a * b)
+    if abs(abs(c) - 1) < 1e-3:
+        return None
+    if abs(c) > 1:
+        if R.random() < 0.7:
+            return None
+        out = "too far away\n" if c > 1 else "too close\n"
+    else:
+        t2 = math.acos(c)
+        t1 = math.atan2(y, x) - math.atan2(b * math.sin(t2), a + b * math.cos(t2))
+        A, B = t1 * 180 / math.pi, t2 * 180 / math.pi
+        if _rtie([A, B], 1) or min(abs(A), abs(B)) < 0.1:
+            return None
+        out = f"shoulder {A:.1f}, elbow {B:.1f} degrees\ncheck ({x:.2f}, {y:.2f})\n"
+    code = _put(r'''int main(void) {
+    const double a = @a@, b = @b@, x = @x@, y = @y@;        /* link lengths and target in cm */
+    double c = (x * x + y * y - a * a - b * b) / (2 * a * b);       /* cosine of the elbow angle */
+    if (c > 1 || c < -1) {
+        puts(c > 1 ? "too far away" : "too close");
+        return 0;
+    }
+    double elbow = acos(c);
+    double shoulder = atan2(y, x) - atan2(b * sin(elbow), a + b * cos(elbow));
+    printf("shoulder %.1f, elbow %.1f degrees\n", shoulder * 180 / acos(-1), elbow * 180 / acos(-1));
+    double px = a * cos(shoulder) + b * cos(shoulder + elbow);      /* where these angles lead */
+    double py = a * sin(shoulder) + b * sin(shoulder + elbow);
+    printf("check (%.2f, %.2f)\n", fabs(px) < 0.005 ? 0 : px, fabs(py) < 0.005 ? 0 : py);
+    return 0;
+}
+''', a=a, b=b, x=x, y=y)
+    return ([f"Compute the joint angles that bring the hand of an arm with links of {a} and {b} cm to ({x}, {y}).", f"Inverse kinematics of a two-link arm: lengths {a} and {b} cm, target ({x}, {y}).", "Write the inverse kinematics of a two-link robot arm in C."], "stdio.h math.h",
+            ["Get the elbow angle from the triangle of both links and the target distance.", "Stop if no such triangle exists.", "Subtract the inner angle from the direction of the target.", "Check the result with the forward calculation."], code,
+            (f"The target is {d:.2f} cm away, but the arm can only reach distances from {abs(a - b)} to {a + b} cm, so there is no solution. Checking the cosine first keeps acos from getting an impossible value." if abs(c) > 1 else f"The two links and the line to the target, {d:.2f} cm long, form a triangle whose sides are known, so the law of cosines gives the elbow. A second solution exists with the elbow bent to the other side; the program picks one of them. The forward calculation confirms that the angles lead to the target, which is a cheap test for sign errors."), "", out)
+
+
+def rb_odometry(R):
+    w = R.choice([10, 12, 16, 20])
+    mv = []
+    for _ in range(R.randint(3, 5)):
+        k = R.random()
+        s = R.randint(4, 20)
+        mv.append((s, s) if k < 0.4 else (s, s + R.randint(2, 10)) if k < 0.7 else (s + R.randint(2, 10), s))
+    x = y = t = 0.0
+    out, vals = "", []
+    for l, r in mv:
+        d, turn = (l + r) / 2, (r - l) / w
+        x += d * math.cos(t + turn / 2)
+        y += d * math.sin(t + turn / 2)
+        t += turn
+        vals += [x, y, t * 180 / math.pi]
+        out += f"({_r0(x, 2):.2f}, {_r0(y, 2):.2f}), heading {_r0(t * 180 / math.pi, 1):.1f}\n"
+    if _rtie(vals, 2) or _rtie(vals, 1) or any(1e-9 < abs(v) < 0.06 for v in vals):
+        return None
+    code = _put(r'''#define WIDTH @w@.0                                  /* distance between the wheels in cm */
+
+int main(void) {
+    const double wheel[][2] = {@mv@};       /* way of the left and the right wheel in cm */
+    double x = 0, y = 0, heading = 0;
+    for (int i = 0; i < (int)(sizeof wheel / sizeof wheel[0]); i++) {
+        double way = (wheel[i][0] + wheel[i][1]) / 2;
+        double turn = (wheel[i][1] - wheel[i][0]) / WIDTH;      /* in radians, left is positive */
+        x += way * cos(heading + turn / 2);         /* use the direction in the middle of the step */
+        y += way * sin(heading + turn / 2);
+        heading += turn;
+        double degrees = heading * 180 / acos(-1);
+        printf("(%.2f, %.2f), heading %.1f\n", x, y, fabs(degrees) < 0.05 ? 0.0 : degrees);     /* no "-0.0" */
+    }
+    return 0;
+}
+''', w=w, mv=", ".join(f"{{{a}, {b}}}" for a, b in mv))
+    return ([f"Track the position of a robot with two wheels {w} cm apart from the wheel distances (left, right) {', '.join(map(str, mv))} cm.", f"Compute the odometry of a two-wheeled robot: wheel distance {w} cm, steps {', '.join(map(str, mv))}.", "Write odometry for a two-wheeled robot in C."], "stdio.h math.h",
+            ["Take the average of both wheels as the way.", "Divide their difference by the wheel distance to get the turn.", "Move in the direction halfway through the turn.", "Update the heading."], code,
+            f"Equal ways of both wheels mean driving straight. If the right wheel goes further, the robot turns left, and the difference divided by {w} cm is the angle in radians. Using the direction in the middle of each step comes closer to the real curve than using the one at the start. Small errors, such as slipping wheels, add up over time, so robots correct the result now and then with a landmark or another sensor.", "", out)
+
+
+def rb_encoder(R):
+    seq = [0, 1, 3, 2]
+    i, st, true = 0, [0], 0
+    for _ in range(R.randint(3, 5)):
+        d, n = R.choice([1, 1, -1]), R.randint(2, 6)
+        for _ in range(n):
+            i = (i + d) % 4
+            st.append(seq[i])
+            true += d
+    err = 0
+    if R.random() < 0.3:
+        k = R.randrange(1, len(st) - 1)
+        del st[k]
+    tab = {(0, 1): 1, (1, 3): 1, (3, 2): 1, (2, 0): 1, (1, 0): -1, (3, 1): -1, (2, 3): -1, (0, 2): -1}
+    pos = 0
+    for a, b in zip(st, st[1:]):
+        if a != b:
+            if (a, b) in tab:
+                pos += tab[(a, b)]
+            else:
+                err += 1
+    per, cm = R.choice([20, 40, 80]), R.choice([10, 20, 30])
+    way = pos * cm / per
+    if _rtie([way], 2):
+        return None
+    code = _put(r'''int main(void) {
+    /* old and new state of the two signals as a 4-bit number: +1 forward, -1 backward, 2 impossible */
+    static const signed char step[16] = {0, 1, -1, 2, -1, 0, 2, 1, 1, 2, 0, -1, 2, -1, 1, 0};
+    const unsigned char signal[] = {@st@};
+    int position = 0, errors = 0;
+    for (int i = 1; i < (int)sizeof signal; i++) {
+        int s = step[signal[i - 1] << 2 | signal[i]];
+        if (s == 2) {
+            errors++;                               /* both signals changed at once: a step was missed */
+        } else {
+            position += s;
+        }
+    }
+    printf("position %d, errors %d, way %.2f cm\n", position, errors, position * @cm@.0 / @per@);
+    return 0;
+}
+''', st=_js(st), cm=cm, per=per)
+    return ([f"Decode the wheel encoder signal {_js(st)} (two bits per sample) and compute the way for {per} steps per turn and a wheel of {cm} cm around.", f"Count the steps of a quadrature encoder from the states {_js(st)}; {per} steps are {cm} cm.", "Decode a quadrature encoder in C."], "stdio.h",
+            ["Join the old and the new state to a number from 0 to 15.", "Look up whether that means forward, backward or an error.", "Add up the steps.", "Convert steps to centimeters."], code,
+            f"The encoder has two signals that change one after the other. Forward gives the order 0, 1, 3, 2, and backward the reverse, so the last two states tell the direction. The position is {pos} steps. " + ("One jump in the data changes both signals at once, which cannot happen in a single step, so a sample was missed and the position may be off. " if err else "No impossible change occurs, so no step was missed. ") + "The table replaces a long chain of conditions, and it is fast enough for an interrupt.", "", f"position {pos}, errors {err}, way {way:.2f} cm\n")
+
+
+def rb_pid(R):
+    goal, kp, ki, kd = R.choice([50, 60, 80, 100]), R.choice([0.5, 0.8, 1.0]), R.choice([0.1, 0.2]), R.choice([0.0, 0.05, 0.1])
+    n, k = R.randint(8, 12), R.choice([0.3, 0.4, 0.5])
+    v = s = last = 0.0
+    out, vals, top = "", [], 0.0
+    for i in range(1, n + 1):
+        e = goal - v
+        s += e
+        u = kp * e + ki * s + kd * (e - last)
+        u = max(0.0, min(200.0, u))
+        last = e
+        v += k * (u - v)
+        vals += [u, v]
+        top = max(top, v)
+        out += f"{i}: drive {u:.1f}, speed {v:.1f}\n"
+    if _rtie(vals, 1):
+        return None
+    code = _put(r'''int main(void) {
+    const double goal = @g@, kp = @kp@, ki = @ki@, kd = @kd@;
+    double speed = 0, sum = 0, last = 0;
+    for (int step = 1; step <= @n@; step++) {
+        double error = goal - speed;
+        sum += error;
+        double drive = kp * error + ki * sum + kd * (error - last);
+        drive = drive < 0 ? 0 : drive > 200 ? 200 : drive;
+        last = error;
+        speed += @k@ * (drive - speed);              /* simulated motor: follows the drive slowly */
+        printf("%d: drive %.1f, speed %.1f\n", step, drive, speed);
+    }
+    return 0;
+}
+''', g=goal, kp=kp, ki=ki, kd=kd, n=n, k=k)
+    return ([f"Simulate a PID controller that brings a robot wheel to a speed of {goal} (kp {kp}, ki {ki}, kd {kd}, {n} steps, motor factor {k}).", f"Control the speed of a simulated motor with PID: goal {goal}, factors {kp}, {ki} and {kd}, {n} steps, motor factor {k}.", "Write a PID controller for a motor in C."], "stdio.h",
+            ["Compute the error between goal and speed.", "Add a part for the error, for its sum and for its change.", "Limit the drive.", "Let the simulated motor follow."], code,
+            f"The first part pushes in proportion to the error, but with it alone the wheel would stay below the goal. The sum fills this gap, because it grows as long as an error is left. " + ("The third part reacts to the change of the error and softens the approach. " if kd else "The third part is switched off here with kd = 0. ") + (f"The speed rises to {top:.1f}, above the goal of {goal}, before it comes back; a smaller ki would reduce this overshoot. " if top > goal * 1.01 else f"After {n} steps the speed is {v:.1f} of {goal}. ") + "The factors are tuned step by step, first kp, then ki, then kd.", "", out)
+
+
+def rb_profile(R):
+    acc, top = R.choice([1, 2, 5]), R.choice([4, 6, 10])
+    ta = top / acc
+    dist = R.randint(5, 80)
+    tri = top * top / acc >= dist
+    if tri:
+        pk = math.sqrt(dist * acc)
+        ta = pk / acc
+        T = 2 * ta
+    else:
+        pk = float(top)
+        T = 2 * ta + (dist - top * top / acc) / top
+    n = R.choice([4, 5, 6])
+    out, vals = "", [pk, T]
+    for i in range(n + 1):
+        t = T * i / n
+        if t < ta:
+            p = 0.5 * acc * t * t
+        elif t <= T - ta:
+            p = 0.5 * acc * ta * ta + pk * (t - ta)
+        else:
+            p = dist - 0.5 * acc * (T - t) * (T - t)
+        vals += [t, p]
+        out += f"{t:.2f} s: {p:.2f} cm\n"
+    if _rtie(vals, 2) or abs(top * top / acc - dist) < 1e-9:
+        return None
+    code = _put(r'''int main(void) {
+    const double way = @d@, limit = @top@, a = @a@;      /* cm, cm/s and cm/s^2 */
+    double peak = limit;
+    if (limit * limit / a >= way) {                 /* too short to reach the speed limit */
+        peak = sqrt(way * a);
+    }
+    double ramp = peak / a;                         /* time to speed up, and to slow down */
+    double total = 2 * ramp + (way - peak * ramp) / peak;
+    printf("peak %.2f cm/s, %.2f s\n", peak, total);
+    for (int i = 0; i <= @n@; i++) {
+        double t = total * i / @n@, p;
+        if (t < ramp) {
+            p = 0.5 * a * t * t;
+        } else if (t <= total - ramp) {
+            p = 0.5 * a * ramp * ramp + peak * (t - ramp);
+        } else {
+            p = way - 0.5 * a * (total - t) * (total - t);      /* the start, seen from the end */
+        }
+        printf("%.2f s: %.2f cm\n", t, p);
+    }
+    return 0;
+}
+''', d=dist, top=top, a=acc, n=n)
+    return ([f"Plan a smooth robot move over {dist} cm with at most {top} cm/s and an acceleration of {acc} cm/s^2, and print {n + 1} positions.", f"Compute a trapezoidal speed profile for {dist} cm, speed limit {top} cm/s, acceleration {acc} cm/s^2.", "Write a trapezoidal motion profile in C."], "stdio.h math.h",
+            ["Check whether the speed limit can be reached.", "Compute the times for speeding up, driving and slowing down.", "Compute the position in the right part for each time."], code,
+            (f"Speeding up to {top} cm/s and stopping again needs {top * top / acc:g} cm, which is more than the {dist} cm of the move. So the robot turns from speeding up to slowing down in the middle, at a peak of {pk:.2f} cm/s, and the profile is a triangle. " if tri else f"Speeding up and slowing down together need {top * top / acc:g} cm, so {dist - top * top / acc:g} cm are left for driving at the limit of {top} cm/s. ") + f"The move takes {T:.2f} s. A jump to full speed would shake the robot and make wheels or steppers slip. The end is computed as a mirrored start, so it lands exactly on the target.", "", f"peak {pk:.2f} cm/s, {T:.2f} s\n" + out)
+
+
+def rb_filter(R):
+    n = R.randint(5, 8)
+    k = R.choice([0.9, 0.95, 0.98])
+    dt = R.choice([0.1, 0.05])
+    gyro = [R.randint(-20, 40) for _ in range(n)]
+    ang, acc = 0.0, []
+    for g in gyro:
+        ang += g * dt
+        acc.append(round(ang + R.uniform(-4, 4), 1))
+    drift = R.choice([3, 5])
+    a, only, out, vals = 0.0, 0.0, "", []
+    for g, m in zip(gyro, acc):
+        only += (g + drift) * dt
+        a = k * (a + (g + drift) * dt) + (1 - k) * m
+        vals += [a, only]
+        out += f"{a:.2f} {only:.2f}\n"
+    if _rtie(vals, 2) or any(abs(v) < 0.006 for v in vals):
+        return None
+    code = _put(r'''int main(void) {
+    const double turn_rate[] = {@g@};        /* degrees per second, always a bit too high */
+    const double tilt[] = {@m@};   /* degrees from gravity, noisy */
+    const double dt = @dt@, trust = @k@;
+    double angle = 0, only_rate = 0;
+    for (int i = 0; i < (int)(sizeof tilt / sizeof tilt[0]); i++) {
+        only_rate += turn_rate[i] * dt;             /* for comparison */
+        angle = trust * (angle + turn_rate[i] * dt) + (1 - trust) * tilt[i];
+        printf("%.2f %.2f\n", angle, only_rate);
+    }
+    return 0;
+}
+''', g=_js([g + drift for g in gyro]), m=_js(acc), dt=dt, k=k)
+    return ([f"Combine a turn rate sensor ({_js([g + drift for g in gyro])} degrees per second) and a tilt sensor ({_js(acc)} degrees) with a complementary filter, step {dt} s, factor {k}.", f"Estimate the tilt of a balancing robot with a complementary filter (factor {k}, step {dt} s). Rates {_js([g + drift for g in gyro])}, tilts {_js(acc)}.", "Write a complementary filter for a robot in C."], "stdio.h",
+            ["Add up the turn rate to follow fast moves.", f"Trust this value to {k}.", "Mix in a little of the tilt sensor.", "Print both the mix and the pure sum."], code,
+            f"Each sensor has a weakness. The turn rate is smooth, but it is always a little wrong, and adding it up lets the error grow without end. The tilt sensor has no such drift, but it shakes with every movement. The filter follows the first for quick changes and lets the second pull the result back slowly. At the end the mix says {a:.2f} and the pure sum {only:.2f} degrees. It needs only one line, so it fits on the smallest controllers.", "", out)
+
+
+def rb_kalman(R):
+    true = R.randint(40, 90)
+    q, r = R.choice([0.5, 1.0, 2.0]), R.choice([4.0, 9.0, 16.0])
+    z = [true + R.randint(-6, 6) for _ in range(R.randint(5, 8))]
+    x, p = float(z[0] + R.choice([-10, 10])), 100.0
+    x0, out, vals = x, "", []
+    ks = []
+    for m in z:
+        p += q
+        k = p / (p + r)
+        x += k * (m - x)
+        p *= 1 - k
+        ks.append(k)
+        vals += [x, k, p]
+        out += f"measured {m}, trust {k:.3f}, estimate {x:.2f}\n"
+    if _rtie(vals, 2) or _rtie(vals, 3):
+        return None
+    code = _put(r'''int main(void) {
+    const double measured[] = {@z@};    /* distance sensor in cm */
+    const double motion = @q@, noise = @r@;          /* variance added per step, variance of the sensor */
+    double x = @x0@, p = 100;                         /* first guess and how unsure it is */
+    for (int i = 0; i < (int)(sizeof measured / sizeof measured[0]); i++) {
+        p += motion;                                /* time makes the estimate less sure */
+        double trust = p / (p + noise);             /* near 1: believe the sensor */
+        x += trust * (measured[i] - x);
+        p *= 1 - trust;                             /* a measurement makes it surer */
+        printf("measured %g, trust %.3f, estimate %.2f\n", measured[i], trust, x);
+    }
+    return 0;
+}
+''', z=_js(z), q=q, r=r, x0=f"{x0:g}")
+    return ([f"Estimate a distance from the noisy measurements {_js(z)} with a one-dimensional Kalman filter (first guess {x0:g} with variance 100, motion variance {q}, sensor variance {r}).", f"Smooth the distance readings {_js(z)} of a robot with a Kalman filter: start {x0:g}, variances {q} and {r}.", "Write a one-dimensional Kalman filter in C."], "stdio.h",
+            ["Raise the uncertainty a little in every step.", "Compute how much to trust the sensor.", "Move the estimate toward the measurement by this share.", "Lower the uncertainty."], code,
+            f"The filter knows how unsure its own estimate is and compares that with the noise of the sensor. The first guess is very unsure, so the first measurement counts almost fully, with {ks[0]:.3f}. Later the estimate is better than a single measurement, and the trust settles near {ks[-1]:.3f}. That makes the result calm but still able to follow a moving robot. A plain average would react more and more slowly instead.", "", out)
+
+
+def rb_mapping(R):
+    n = R.randint(8, 12)
+    wall = R.randint(4, n - 2)
+    zs = [wall + (0 if R.random() < 0.75 else R.choice([-1, 1])) for _ in range(R.randint(3, 5))]
+    m = [0] * n
+    for z in zs:
+        for i in range(n):
+            if i < z:
+                m[i] -= 2
+            elif i == z:
+                m[i] += 4
+    m = [max(-10, min(10, v)) for v in m]
+    s = "".join("#" if v > 2 else "." if v < -2 else "?" for v in m)
+    code = _put(r'''#define CELLS @n@
+
+int main(void) {
+    const int hit[] = {@z@};                /* cell in which the distance sensor saw a wall */
+    int score[CELLS] = {0};                         /* above 0: probably a wall, below 0: probably free */
+    for (int k = 0; k < (int)(sizeof hit / sizeof hit[0]); k++) {
+        for (int i = 0; i <= hit[k] && i < CELLS; i++) {
+            score[i] += i < hit[k] ? -2 : 4;        /* the beam passed these cells and stopped here */
+        }
+    }
+    for (int i = 0; i < CELLS; i++) {
+        int v = score[i] < -10 ? -10 : score[i] > 10 ? 10 : score[i];
+        printf("%d%s", v, i < CELLS - 1 ? " " : "\n");
+        score[i] = v;
+    }
+    for (int i = 0; i < CELLS; i++) {
+        putchar(score[i] > 2 ? '#' : score[i] < -2 ? '.' : '?');
+    }
+    putchar('\n');
+    return 0;
+}
+''', n=n, z=_js(zs))
+    return ([f"Build a map of {n} cells in front of a robot from the distance readings {_js(zs)} (cell of the wall), adding 4 for a hit and subtracting 2 for free cells.", f"Update a small occupancy map with {n} cells from the noisy wall positions {_js(zs)}.", "Write an occupancy map for a robot in C."], "stdio.h",
+            ["Start every cell at 0, which means unknown.", "Lower all cells the beam passed.", "Raise the cell where it stopped.", "Show walls, free cells and unknown ones."], code,
+            f"One reading can be wrong, so the map collects votes instead of believing it at once. Cells before the wall are seen as free again and again, and the wall cell gains points: cell {max(range(n), key=lambda i: m[i])} ends with {max(m)}. Cells that no beam reached stay 0. The limits of -10 and 10 make sure that the map can still change if something moves. The points behave like logarithms of odds, which is why they may be added.", "", _js(m, " ") + "\n" + s + "\n")
+
+
+def rb_cover(R):
+    h, w = R.randint(3, 5), R.randint(4, 7)
+    g = [["#" if R.random() < 0.15 and (r, c) != (0, 0) else "." for c in range(w)] for r in range(h)]
+    m = ["".join(r) for r in g]
+    from collections import deque
+    left = {(r, c) for r in range(h) for c in range(w) if m[r][c] == "."}
+    pos, moves, order = (0, 0), 0, 1
+    left.discard(pos)
+    num = {(0, 0): 1}
+    D = [(0, 1), (0, -1), (1, 0), (-1, 0)]
+    while True:
+        dist, dq, goal = {pos: 0}, deque([pos]), None
+        while dq and goal is None:
+            p = dq.popleft()
+            for a, b in D:
+                q = (p[0] + a, p[1] + b)
+                if 0 <= q[0] < h and 0 <= q[1] < w and m[q[0]][q[1]] == "." and q not in dist:
+                    dist[q] = dist[p] + 1
+                    dq.append(q)
+                    if q in left and goal is None:
+                        goal = q
+        if goal is None:
+            break
+        moves += dist[goal]
+        pos = goal
+        left.discard(goal)
+        order += 1
+        num[goal] = order
+    if not any("#" in r for r in m):
+        return None
+    grid = "".join("".join(f"{num.get((r, c), 0):3d}" if m[r][c] == "." else "  #" for c in range(w)) + "\n" for r in range(h))
+    code = _put(r'''#define H @h@
+#define W @w@
+
+static const char *room[H] = {@m@};
+static int order[H][W];                             /* 0: not cleaned yet */
+
+int go_to_nearest(int *at) {                        /* distance to the nearest dirty cell, 0 if none */
+    static const int step[4][2] = {{0, 1}, {0, -1}, {1, 0}, {-1, 0}};
+    int far[H][W], queue[H * W], head = 0, tail = 0;
+    memset(far, -1, sizeof far);
+    far[*at / W][*at % W] = 0;
+    queue[tail++] = *at;
+    while (head < tail) {
+        int r = queue[head] / W, c = queue[head] % W;
+        head++;
+        for (int k = 0; k < 4; k++) {
+            int y = r + step[k][0], x = c + step[k][1];
+            if (y < 0 || y >= H || x < 0 || x >= W || room[y][x] == '#' || far[y][x] >= 0) {
+                continue;
+            }
+            far[y][x] = far[r][c] + 1;
+            queue[tail++] = y * W + x;
+            if (order[y][x] == 0) {
+                *at = y * W + x;
+                return far[y][x];
+            }
+        }
+    }
+    return 0;
+}
+
+int main(void) {
+    int at = 0, moves = 0, cells = 1, way;
+    order[0][0] = 1;
+    while ((way = go_to_nearest(&at)) > 0) {
+        moves += way;
+        order[at / W][at % W] = ++cells;
+    }
+    for (int r = 0; r < H; r++) {
+        for (int c = 0; c < W; c++) {
+            if (room[r][c] == '#') {
+                printf("  #");
+            } else {
+                printf("%3d", order[r][c]);
+            }
+        }
+        printf("\n");
+    }
+    printf("%d cells in %d moves\n", cells, moves);
+    return 0;
+}
+''', h=h, w=w, m=", ".join(f'"{x}"' for x in m))
+    miss = len(left)
+    return ([f"Let a cleaning robot cover the room {' '.join(m)} (# is furniture) from the top left, always driving to the nearest dirty cell.", f"Plan the order in which a vacuum robot cleans {' '.join(m)}, starting at the top left.", "Write a coverage planner for a cleaning robot in C."], "stdio.h string.h",
+            ["Mark the start as clean.", "Search outward in circles for the nearest dirty cell.", "Drive there and number it.", "Stop when no dirty cell can be reached."], code,
+            f"A breadth-first search finds the nearest dirty cell around furniture, so the robot never gets stuck at an obstacle. It cleans {order} cells with {moves} moves, and {moves - order + 1} of these moves cross cells that are already clean. " + (f"{miss} cell{'s are' if miss > 1 else ' is'} enclosed by furniture and stay{'' if miss > 1 else 's'} at 0. " if miss else "") + "Taking the nearest cell each time is simple and good, but not always the shortest way in total.", "", grid + f"{order} cells in {moves} moves\n")
+
+
+def rb_pick(R):
+    ok = R.randint(1, 3)
+    stop = R.random() < 0.35
+    at = R.randint(3, 6) if stop else 0
+    w = R.randint(100, 900)
+    lim = R.choice([500, 600, 800])
+    seq, st, tries, t = [], "above part", 0, 0
+    out = ""
+    while True:
+        t += 1
+        if stop and t == at:
+            out += f"{t}: emergency stop, motors off\n"
+            break
+        out += f"{t}: {st}\n"
+        if st == "above part":
+            st = "lower"
+        elif st == "lower":
+            st = "close gripper"
+        elif st == "close gripper":
+            tries += 1
+            if tries >= ok:
+                st = "lift"
+            elif tries == 2:
+                st = "report missing part"
+            else:
+                st = "open and retry"
+        elif st == "open and retry":
+            st = "lower"
+        elif st == "lift":
+            st = "put down, too heavy" if w > lim else "above box"
+        elif st == "above box":
+            st = "open gripper"
+        else:
+            break
+    code = _put(r'''typedef enum { ABOVE, LOWER, CLOSE, RETRY, LIFT, BOX, OPEN, HEAVY, MISSING } State;
+
+int part_in_gripper(int attempt) {                  /* simulated touch sensor */
+    return attempt >= @ok@;
+}
+
+int main(void) {
+    static const char *name[] = {"above part", "lower", "close gripper", "open and retry", "lift", "above box", "open gripper", "put down, too heavy", "report missing part"};
+    const int weight = @w@, limit = @lim@, stop_at = @at@;     /* grams; step of the stop button, 0 = never */
+    State state = ABOVE;
+    int attempts = 0;
+    for (int step = 1; ; step++) {
+        if (step == stop_at) {                      /* checked first, in every state */
+            printf("%d: emergency stop, motors off\n", step);
+            return 0;
+        }
+        printf("%d: %s\n", step, name[state]);
+        switch (state) {
+        case ABOVE: state = LOWER; break;
+        case LOWER: state = CLOSE; break;
+        case CLOSE:
+            attempts++;
+            state = part_in_gripper(attempts) ? LIFT : attempts < 2 ? RETRY : MISSING;
+            break;
+        case RETRY: state = LOWER; break;
+        case LIFT: state = weight > limit ? HEAVY : BOX; break;
+        case BOX: state = OPEN; break;
+        default: return 0;                          /* the job is finished */
+        }
+    }
+}
+''', ok=ok, w=w, lim=lim, at=at)
+    return ([f"Simulate a robot arm that picks up a part of {w} g and puts it into a box. The grip works at attempt {ok}, two attempts are allowed, the limit is {lim} g" + (f", and the emergency stop is pressed at step {at}." if stop else "."), f"Write a pick and place state machine: part {w} g, limit {lim} g, successful grip at attempt {ok} of at most 2{f', stop button at step {at}' if stop else ''}.", "Write a pick and place state machine for a robot arm in C."], "stdio.h",
+            ["Check the stop button before anything else.", "Go through the states above, lower, close, lift and release.", "Try a failed grip once more.", "Put the part down if it is too heavy."], code,
+            ("The stop button is tested first in every step, so no state can delay it, and the arm stops at step " + f"{at}. " if stop else "") + f"Every state has one job, and sensors decide what follows. " + (f"The first grip fails, so the arm opens and tries again. " if ok == 2 and "retry" in out else "Two failed grips mean that the part is probably missing, so the robot reports it instead of trying forever. " if "missing" in out else "") + (f"The part is heavier than {lim} g, so it is put down again. " if "heavy" in out else "") + "On a real robot the emergency stop must also cut the motor power by hardware, because a program can hang.", "", out)
+
+
+def rb_field(R):
+    g, o = (R.randint(12, 18), R.randint(-2, 6)), None
+    s = (0.0, float(R.randint(-3, 3)))
+    o = (R.randint(5, 9), R.randint(-2, 4))
+    reach, push = R.choice([3, 4]), R.choice([4, 6, 8])
+    x, y = s
+    pts, near = [(x, y)], 1e9
+    for i in range(60):
+        dx, dy = g[0] - x, g[1] - y
+        d = math.sqrt(dx * dx + dy * dy)
+        if d < 1:
+            break
+        fx, fy = dx / d, dy / d
+        ox, oy = x - o[0], y - o[1]
+        q = math.sqrt(ox * ox + oy * oy)
+        near = min(near, q)
+        if q < 1e-6:
+            return None
+        if q < reach:
+            f = push * (1 / q - 1 / reach)
+            fx += f * ox / q
+            fy += f * oy / q
+        l = math.sqrt(fx * fx + fy * fy)
+        if l < 0.05:
+            return None
+        x += 0.5 * fx / l
+        y += 0.5 * fy / l
+        pts.append((x, y))
+    n = len(pts) - 1
+    done = n < 60
+    vals = [v for p in pts[::5] for v in p] + [near, x, y]
+    if _rtie(vals, 2) or any(1e-9 < abs(v) < 0.006 for v in vals) or near > reach or (done is False and R.random() < 0.6):
+        return None
+    if not done and math.hypot(pts[-1][0] - pts[-3][0], pts[-1][1] - pts[-3][1]) > 0.3:
+        return None
+    out = "".join(f"{i}: ({pts[i][0]:.2f}, {pts[i][1]:.2f})\n" for i in range(0, n + (0 if done else 0), 5)) + (f"arrived after {n} steps" if done else "stuck, a new plan is needed") + f", nearest {near:.2f}\n"
+    code = _put(r'''int main(void) {
+    const double goal[2] = {@g@}, block[2] = {@o@}, reach = @r@, push = @p@;
+    double x = @x@, y = @y@, nearest = 1e9;
+    for (int step = 0; step < 60; step++) {
+        double dx = goal[0] - x, dy = goal[1] - y, d = sqrt(dx * dx + dy * dy);
+        if (d < 1) {
+            printf("arrived after %d steps, nearest %.2f\n", step, nearest);
+            return 0;
+        }
+        if (step % 5 == 0) {
+            printf("%d: (%.2f, %.2f)\n", step, x, y);
+        }
+        double fx = dx / d, fy = dy / d;            /* the goal pulls with a force of 1 */
+        double ox = x - block[0], oy = y - block[1], q = sqrt(ox * ox + oy * oy);
+        nearest = q < nearest ? q : nearest;
+        if (q < reach) {                            /* the obstacle pushes, stronger when near */
+            double f = push * (1 / q - 1 / reach);
+            fx += f * ox / q;
+            fy += f * oy / q;
+        }
+        double length = sqrt(fx * fx + fy * fy);
+        x += 0.5 * fx / length;                     /* half a unit in the direction of the sum */
+        y += 0.5 * fy / length;
+    }
+    printf("stuck, a new plan is needed, nearest %.2f\n", nearest);
+    return 0;
+}
+''', g=_js(g), o=_js(o), r=reach, p=push, x=f"{s[0]:g}", y=f"{s[1]:g}")
+    return ([f"Steer a robot from ({s[0]:g}, {s[1]:g}) to {g} around an obstacle at {o} with a potential field (reach {reach}, strength {push}).", f"Avoid the obstacle at {o} on the way from ({s[0]:g}, {s[1]:g}) to {g}: the goal pulls, the obstacle pushes within {reach} units with strength {push}.", "Write potential field navigation for a robot in C."], "stdio.h math.h",
+            ["Let the goal pull with a constant force.", "Let the obstacle push when it is near.", "Add both and take a small step in this direction.", "Stop near the goal or after 60 steps."], code,
+            f"The robot behaves like a ball that rolls toward the goal and is pushed away from obstacles, so no map and no path are needed. It never comes closer than {near:.2f} units to the obstacle. " + ("Here it reaches the goal. The weak point is a place where pull and push cancel each other out, for example exactly behind an obstacle." if done else "Here pull and push cancel each other out, and the robot only trembles in place. This is the known weakness of the method.") + " A path planner or a small sideways push helps in such a case.", "", out)
+
+
+def rb_stepper(R):
+    pat = [0b0001, 0b0011, 0b0010, 0b0110, 0b0100, 0b1100, 0b1000, 0b1001]
+    per, deg = R.choice([400, 200, 4096]), R.choice([9, 18, 45, 90, -9, -18, -45, -90])
+    n = deg * per / 360
+    n = int(abs(n) + 0.5) * (1 if n > 0 else -1)
+    k, show = 0, min(6, abs(n))
+    if abs(n) < 4:
+        return None
+    out = ""
+    for i in range(abs(n)):
+        k = (k + (1 if n > 0 else -1)) & 7
+        if i < show:
+            out += f"{pat[k] >> 3 & 1}{pat[k] >> 2 & 1}{pat[k] >> 1 & 1}{pat[k] & 1}\n"
+    real = n * 360 / per
+    if _rtie([real], 2):
+        return None
+    code = _put(r'''#define STEPS_PER_TURN @per@
+
+static volatile uint8_t coils;                      /* simulated output port, one bit per coil */
+
+int main(void) {
+    static const uint8_t pattern[8] = {0x1, 0x3, 0x2, 0x6, 0x4, 0xC, 0x8, 0x9};
+    const int degrees = @deg@;
+    int steps = (abs(degrees) * STEPS_PER_TURN + 180) / 360, at = 0;
+    for (int i = 0; i < steps; i++) {
+        at = (at + (degrees > 0 ? 1 : -1)) & 7;     /* go around the table of eight patterns */
+        coils = pattern[at];
+        if (i < 6) {                                /* show the first patterns only */
+            printf("%d%d%d%d\n", coils >> 3 & 1, coils >> 2 & 1, coils >> 1 & 1, coils & 1);
+        }
+    }
+    coils = 0;                                      /* no current when standing still */
+    printf("%d steps, %.2f degrees\n", steps, (degrees > 0 ? 1 : -1) * steps * 360.0 / STEPS_PER_TURN);
+    return 0;
+}
+''', per=per, deg=deg)
+    return ([f"Turn a simulated stepper motor with {per} half steps per turn by {deg} degrees and print the first coil patterns.", f"Drive the four coils of a stepper motor for {deg} degrees ({per} half steps per turn).", "Drive a stepper motor with half steps in C."], "stdio.h stdint.h stdlib.h",
+            ["Convert the angle to a whole number of steps.", "Walk through the table of eight coil patterns.", "Walk backwards for a negative angle.", "Switch the coils off at the end."], code,
+            f"One or two neighboring coils pull the rotor to the next position, so the order of the patterns decides the direction. {abs(deg)} degrees are {abs(n)} steps, which gives {abs(real):.2f} degrees. " + ("The angle does not fit a whole number of steps, so a small rest remains. " if abs(real - deg) > 1e-9 else "") + "A stepper needs no sensor for its position as long as it never misses a step. For that it must start slowly and must not be overloaded. Switching the coils off saves energy, but the motor then holds its position only weakly.", "", out + f"{abs(n)} steps, {real:.2f} degrees\n")
+
+
+ROBOTICS_KINDS = [(rb_forward, 7), (rb_inverse, 7), (rb_odometry, 6), (rb_encoder, 5), (rb_pid, 6), (rb_profile, 5), (rb_filter, 4), (rb_kalman, 6), (rb_mapping, 4), (rb_cover, 6), (rb_pick, 5), (rb_field, 5), (rb_stepper, 2)]
+
+ROBOTICS_QA = [   # (wordings, the last one kept for the test; answer; entries for ask_wordings())
+    (["What is a robot?", "What parts does a robot have?", "How does a robot decide what to do?"],
+     "A robot is a machine that senses, decides and acts. Sensors measure distances, angles or contacts, a program chooses the next action, and motors carry it out. This happens many times per second, because the world changes and movements are never exact. Simple robots follow fixed rules, others plan a path or learn from experience.",
+     "@N a robot // an actuator @D a sensor ~ an actuator // a robot ~ an automatic machine @V start with robotics in C"),
+    (["What is forward kinematics?", "How do I compute the position of a robot hand?", "Why do joint angles add up along an arm?"],
+     "Forward kinematics computes where the hand is when all joint angles are known. Each joint turns everything after it, so the angles add up from the base to the hand. For each link, add its length times cosine to x and its length times sine to y. There is always exactly one answer.",
+     "@N forward kinematics @D forward kinematics ~ inverse kinematics @V compute the position of a robot arm in C"),
+    (["What is inverse kinematics?", "Why can a robot arm reach a point in two ways?", "How do I find the angles for a target position?"],
+     "Inverse kinematics finds the joint angles for a wanted position. For two links, the law of cosines gives the elbow angle, and the shoulder follows from the direction of the target. The elbow can bend to either side, so there are often two solutions, and none if the target is out of reach. Arms with more joints use step by step methods.",
+     "@N inverse kinematics @V write inverse kinematics in C"),
+    (["What is odometry?", "How does a robot know where it is from its wheels?", "Why does odometry drift?"],
+     "Odometry adds up the movement of the wheels. The average of both wheels is the way, and their difference divided by the distance between them is the turn. Each step moves the position a little. Slipping wheels and wrong wheel sizes cause small errors that add up, so the result must be corrected now and then with another sensor.",
+     "@N odometry // dead reckoning @V compute the position of a wheeled robot in C"),
+    (["How does a wheel encoder work?", "Why does an encoder have two signals?", "What does quadrature mean?"],
+     "A wheel encoder sends pulses while the wheel turns. Two signals are shifted by a quarter of a period, which is called quadrature, so the order in which they change tells the direction. Counting the changes gives the way. If both change at once, a step was missed, and the program should read the signals faster, usually in an interrupt.",
+     "@N a wheel encoder // a quadrature encoder @V read a wheel encoder in C"),
+    (["What does a PID controller do?", "What are the three parts of PID?", "How do I tune a PID controller?"],
+     "A PID controller compares a wanted value with the measured one and computes the drive from three parts: the error now, the sum of past errors and the change of the error. The first reacts, the second removes a lasting difference, and the third dampens. Tune them one after the other: raise the first until it reacts well, add a little of the second, then the third if it swings.",
+     "@N a PID controller @D the P part ~ the I part // PID control ~ on-off control @V write a PID controller in C"),
+    (["Why should a robot start and stop slowly?", "What is a trapezoidal speed profile?", "How do I plan a smooth move?"],
+     "A sudden jump to full speed shakes the robot, and wheels or motors slip. A trapezoidal profile speeds up evenly, drives at the limit and slows down evenly. If the way is too short to reach the limit, the middle part is missing and the profile is a triangle. The three times follow from the way, the speed limit and the acceleration.",
+     "@N a trapezoidal speed profile // a motion profile @V plan a smooth robot move in C"),
+    (["What is sensor fusion?", "Why combine several sensors?", "What does a complementary filter do?"],
+     "Sensor fusion combines sensors that have different weaknesses. A turn rate sensor is smooth but drifts over time, and a tilt sensor does not drift but shakes. A complementary filter follows the first for fast changes and lets the second correct it slowly, for example with 98% and 2%. The result is better than either sensor alone.",
+     "@N sensor fusion // a complementary filter @D a complementary filter ~ a Kalman filter @V combine two sensors in C"),
+    (["What is a Kalman filter?", "How does a Kalman filter decide what to trust?", "When is a Kalman filter useful?"],
+     "A Kalman filter estimates a value from noisy measurements and also keeps track of how unsure the estimate is. In each step the uncertainty grows a little. Then the measurement pulls the estimate, strongly if the estimate is unsure and weakly if the sensor is noisy. It is used for positions, speeds and other values that change over time.",
+     "@N a Kalman filter @D a Kalman filter ~ a moving average @V write a Kalman filter in C"),
+    (["How does a robot build a map?", "What is an occupancy grid?", "Why does a robot not trust a single measurement?"],
+     "An occupancy grid divides the room into cells, each with a score. A distance sensor lowers the cells its beam passes and raises the one where it stops. After several readings, walls stand out and single errors vanish. Cells that were never seen stay unknown. To map while moving, the robot must also estimate its own position at the same time.",
+     "@N an occupancy grid // robot mapping @V build a map with a distance sensor in C"),
+    (["How does a cleaning robot cover a whole room?", "What is coverage planning?", "How does a vacuum robot avoid missing a spot?"],
+     "The robot keeps a map of cells and marks what is clean. Simple robots drive parallel lanes, others always go to the nearest dirty cell, found with a search around obstacles. When no dirty cell can be reached, the work is done. A good plan crosses clean cells as rarely as possible and leaves enough battery for the way back.",
+     "@N coverage planning @V plan the path of a cleaning robot in C"),
+    (["What is a potential field in robotics?", "How can a robot avoid obstacles without a map?", "Why can a robot get stuck in a potential field?"],
+     "In a potential field the goal pulls the robot and every obstacle nearby pushes it away. The robot moves in the direction of the sum. This is quick to compute and needs no plan. The weakness is a place where all forces cancel each other out: the robot stops there although the goal is not reached. A path planner or a sideways push solves this.",
+     "@N a potential field @D a potential field ~ path planning @V avoid obstacles with a potential field in C"),
+    (["How does a stepper motor work?", "What is the difference between a stepper motor and a servo?", "Why does a stepper motor lose steps?"],
+     "A stepper motor moves by a fixed angle whenever its coils are switched in the right order, so counting steps gives the position without a sensor. A servo measures its angle and corrects it all the time. A stepper loses steps if it starts too fast or carries too much, and it does not notice, so it should speed up slowly and find a reference point after switching on.",
+     "@N a stepper motor // a servo motor @D a stepper motor ~ a servo motor @V drive a stepper motor in C"),
+    (["How do I make a robot safe?", "What must an emergency stop do?", "Why is a software stop not enough?"],
+     "A robot needs limits for speed, force and angles, and it must stop when a person comes too close or a sensor fails. An emergency stop has to cut the motor power by hardware, because a program can hang. The software checks the stop signal first in every step as well. After a stop, the robot must not start again by itself.",
+     "@N robot safety // an emergency stop @V add an emergency stop to a robot program"),
+]
+
+
+def make_robotics(seed, tests, taken):
+    """Robotics with simulated hardware: (documents, test items, checks to run)."""
+    return make_area(seed, 521, "robotics", ROBOTICS_KINDS, ROBOTICS_QA, 2800, 110, 16, tests, taken)
+
+
+# ----------------------------------------------------------------------------- hybrid programs: two or three areas working together
+# Written for this dataset. Every program joins topics of the other areas; the explanation names each part and how they connect.
+def _hs(x):
+    return 1 / (1 + math.exp(-x))
+
+
+def _hb(vals, d):
+    return any(abs(abs(v) * 10 ** d % 1 - 0.5) < 1e-5 for v in vals)
+
+
+def _hrows(rows, pad=8):
+    return ",\n".join(" " * pad + f'"{r}"' for r in rows)
+
+
+def _hfall(x, a, b):
+    return 1.0 if x <= a else 0.0 if x >= b else (b - x) / (b - a)
+
+
+_HFALL = r'''double falling(double x, double from, double to) {  /* 1 below from, 0 above to */
+    return x <= from ? 1 : x >= to ? 0 : (to - x) / (to - from);
+}
+'''
+
+
+def hy_pca_class(R):
+    n = 3
+    a = [(R.randint(0, 5), R.randint(0, 5)) for _ in range(n)]
+    dx, dy = R.choice([(8, 6), (9, 3), (5, 9), (10, 10)])
+    b = [(R.randint(0, 5) + dx, R.randint(0, 5) + dy) for _ in range(n)]
+    q = (R.randint(0, 14), R.randint(0, 14))
+    p = a + b
+    mx, my = sum(x for x, _ in p) / 6, sum(y for _, y in p) / 6
+    xx = xy = yy = 0.0
+    for x, y in p:
+        xx += (x - mx) * (x - mx)
+        xy += (x - mx) * (y - my)
+        yy += (y - my) * (y - my)
+    ang = 0.5 * math.atan2(2 * xy, xx - yy)
+    c, s = math.cos(ang), math.sin(ang)
+    f = lambda t: (t[0] - mx) * c + (t[1] - my) * s
+    A, B, Q = sum(map(f, a)) / n, sum(map(f, b)) / n, f(q)
+    if _hb([A, B, Q, c, s], 2) or min(map(abs, (A, B, Q, c, s))) < 0.006 or abs(abs(Q - A) - abs(Q - B)) < 0.01 or len(set(p)) < 6:
+        return None
+    k = 0 if abs(Q - A) < abs(Q - B) else 1
+    code = _put(r'''int main(void) {
+    const double p[6][2] = {@p@};    /* 3 points of class 0, then 3 of class 1 */
+    const double q[2] = {@q@};
+    double mx = 0, my = 0, xx = 0, xy = 0, yy = 0, middle[2] = {0};
+    /* part 1: find the direction with the largest spread */
+    for (int i = 0; i < 6; i++) {
+        mx += p[i][0] / 6;
+        my += p[i][1] / 6;
+    }
+    for (int i = 0; i < 6; i++) {
+        double x = p[i][0] - mx, y = p[i][1] - my;
+        xx += x * x;
+        xy += x * y;
+        yy += y * y;
+    }
+    double angle = 0.5 * atan2(2 * xy, xx - yy), c = cos(angle), s = sin(angle);
+    /* part 2: classify with one number per point */
+    for (int i = 0; i < 6; i++) {
+        middle[i / 3] += ((p[i][0] - mx) * c + (p[i][1] - my) * s) / 3;
+    }
+    double t = (q[0] - mx) * c + (q[1] - my) * s;
+    printf("direction (%.2f, %.2f)\ncenters %.2f and %.2f\n", c, s, middle[0], middle[1]);
+    printf("new point %.2f: class %d\n", t, fabs(t - middle[0]) < fabs(t - middle[1]) ? 0 : 1);
+    return 0;
+}
+''', p=", ".join(f"{{{x}, {y}}}" for x, y in p), q=_js(q))
+    A1, B1 = ", ".join(map(str, a)), ", ".join(map(str, b))
+    return ([f"Reduce the points to one dimension with PCA and then classify {q} by the nearest class center. Class 0: {A1}. Class 1: {B1}.", f"Combine principal component analysis with a nearest center classifier: class 0 {A1}, class 1 {B1}, new point {q}.", "Combine PCA and a nearest center classifier in C."], "stdio.h math.h",
+            ["Part 1, dimensionality reduction: center the points and find the direction with the largest spread.", "Project every point onto it.", "Part 2, classification: average the projections of each class.", "Give the new point the class of the nearer center."], code,
+            f"The first part replaces two numbers per point by one, its position along the direction ({c:.2f}, {s:.2f}). The second part then only compares positions on a line. The centers lie at {A:.2f} and {B:.2f}, and the new point at {Q:.2f} is nearer to class {k}. The parts fit together because the two groups lie apart, so most of the spread comes from the gap between them. PCA does not know the classes, though: if the groups were long and lay side by side, it could choose the wrong direction.", "",
+            f"direction ({c:.2f}, {s:.2f})\ncenters {A:.2f} and {B:.2f}\nnew point {Q:.2f}: class {k}\n")
+
+
+def hy_vibration(R):
+    n = 16
+    k, a = R.randint(1, 6), R.randint(2, 9)
+    j, b = R.choice([x for x in range(1, 8) if x != k]), 1
+    lo, hi = R.choice([(2, 6), (3, 8), (2, 8)])
+    deg = 1 - _hfall(a, lo, hi)
+    sp = R.choice([800, 1000, 1200])
+    new = sp * (1 - 0.6 * deg)
+    if _hb([deg, float(a)], 2) or _hb([new], 0):
+        return None
+    code = _put(r'''#define N 16
+
+@fall@
+int main(void) {
+    double x[N], strongest = 0;
+    int bin = 0;
+    for (int i = 0; i < N; i++) {                   /* simulated vibration sensor on the drum */
+        double t = 2 * acos(-1) * i / N;
+        x[i] = @a@ * sin(@k@ * t) + sin(@j@ * t);
+    }
+    for (int k = 1; k < N / 2; k++) {               /* part 1: which frequency shakes the machine? */
+        double re = 0, im = 0;
+        for (int i = 0; i < N; i++) {
+            re += x[i] * cos(2 * acos(-1) * k * i / N);
+            im += x[i] * sin(2 * acos(-1) * k * i / N);
+        }
+        double size = 2 * sqrt(re * re + im * im) / N;
+        if (size > strongest) {
+            strongest = size;
+            bin = k;
+        }
+    }
+    double strong = 1 - falling(strongest, @lo@, @hi@);     /* part 2: how strong is it, from 0 to 1? */
+    double speed = @sp@ * (1 - 0.6 * strong);
+    printf("bin %d, amplitude %.2f\nstrong %.2f, speed %.0f\n", bin, strongest, strong, speed);
+    return 0;
+}
+''', fall=_HFALL, a=a, k=k, j=j, lo=lo, hi=hi, sp=sp)
+    return ([f"Find the strongest vibration of a simulated washing machine drum with a DFT and slow the drum down with fuzzy logic. Signal {a} sin({k}t) + sin({j}t), 16 samples, strong from {lo} to {hi}, full speed {sp}.", f"Combine a Fourier transform with a fuzzy rule: the vibration {a} sin({k}t) + sin({j}t) lowers the drum speed of {sp} by up to 60% (limits {lo} and {hi}).", "Combine a Fourier transform and fuzzy control in C."], "stdio.h math.h",
+            ["Part 1, signal: transform 16 vibration samples.", "Take the strongest frequency and its amplitude.", "Part 2, fuzzy logic: turn the amplitude into a degree of strong.", "Lower the speed in proportion to it."], code,
+            f"The raw samples only jump up and down, so the Fourier transform first finds out what matters: bin {k} with the amplitude {a}. The weaker wave in bin {j} is ignored. The fuzzy part then answers how bad that is. An amplitude of {a} counts as strong to {deg:.2f}, which lowers the speed from {sp} to {new:.0f}. The amplitude is the only number that passes from one part to the other, so each can be tested alone. A single hard limit would make the drum switch between two speeds; the degree changes it smoothly.", "",
+            f"bin {k}, amplitude {a:.2f}\nstrong {deg:.2f}, speed {new:.0f}\n")
+
+
+def hy_camera_steer(R):
+    w, h = R.choice([12, 14, 16]), 3
+    c0 = R.randint(1, w - 4)
+    img = [[R.randint(10, 30) if c0 + (r % 2) <= c <= c0 + 1 + (r % 2) else R.randint(60, 90) for c in range(w)] for r in range(h)]
+    lim, k, base = R.choice([40, 45, 50]), R.choice([4, 5, 6, 8]), R.choice([50, 60])
+    p = [c for r in img for c, v in enumerate(r) if v < lim]
+    n, s = len(p), sum(p)
+    e2 = 2 * s - (w - 1) * n
+    e = e2 / (2 * n)
+    left, right = max(0, min(100, base + k * e)), max(0, min(100, base - k * e))
+    pl, pr = int(left * 255 / 100), int(right * 255 / 100)
+    if _hb([e], 2) or _hb([left, right], 1) or any(abs(v * 2.55 - round(v * 2.55)) < 1e-6 and v not in (0, 100) for v in (left, right)):
+        return None
+    code = _put(r'''#define H 3
+#define W @w@
+
+static uint8_t pwm[2];                              /* simulated timer registers of both motors */
+
+double limit(double v) {
+    return v < 0 ? 0 : v > 100 ? 100 : v;
+}
+
+int main(void) {
+    const int image[H][W] = {                       /* simulated camera: a dark line on a bright floor */
+@rows@
+    };
+    int count = 0, sum = 0;
+    for (int r = 0; r < H; r++) {                   /* part 1: find the dark pixels and their center */
+        for (int c = 0; c < W; c++) {
+            if (image[r][c] < @lim@) {
+                count++;
+                sum += c;
+            }
+        }
+    }
+    if (count == 0) {
+        puts("no line");
+        return 0;
+    }
+    double error = (double)sum / count - (W - 1) / 2.0;     /* part 2: how far from the middle? */
+    double left = limit(@base@ + @k@ * error), right = limit(@base@ - @k@ * error);
+    pwm[0] = (uint8_t)(left * 255 / 100);           /* part 3: tell the motors */
+    pwm[1] = (uint8_t)(right * 255 / 100);
+    printf("%d dark pixels, error %+.2f\n", count, error);
+    printf("left %.1f%% (%d), right %.1f%% (%d)\n", left, pwm[0], right, pwm[1]);
+    return 0;
+}
+''', w=w, rows=_grid(img), lim=lim, base=base, k=k)
+    side = "right" if e > 0 else "left" if e < 0 else "middle"
+    return ([f"Steer a robot along a dark line seen by a simulated camera: threshold {lim}, center of the dark pixels, proportional control with base {base}% and factor {k}, 8-bit PWM. Image: {'; '.join(_js(r, ' ') for r in img)}", f"Combine image thresholding, a steering controller and PWM output for a line-following robot (image {'; '.join(_js(r, ' ') for r in img)}, threshold {lim}, base {base}, factor {k}).", "Combine a camera image, a controller and PWM motors in C."], "stdio.h stdint.h",
+            ["Part 1, image processing: mark pixels darker than the threshold and compute their center.", "Part 2, control: take the distance from the middle as the error and mix it into both speeds.", "Part 3, hardware: scale the speeds to 0 to 255 and write the registers."], code,
+            f"The image has {w * h} pixels, but steering needs just one number. The threshold keeps {n} dark pixels, and their center lies {abs(e):.2f} columns {'to the ' + side + ' of' if e else 'from'} the middle. The controller turns this error into two speeds, {left:.1f}% and {right:.1f}%, so " + ("the robot turns toward the line. " if e else "the robot drives straight. ") + "The last part only changes the unit, because the motor hardware counts from 0 to 255. If no dark pixel is found, the program must not divide by zero, so it stops before the second part.", "",
+            f"{n} dark pixels, error {e:+.2f}\nleft {left:.1f}% ({pl}), right {right:.1f}% ({pr})\n")
+
+
+def hy_kalman_brake(R):
+    d0, v = R.randint(70, 110), R.choice([6, 8, 10])
+    n = R.randint(5, 8)
+    z = [d0 - v * i + R.randint(-5, 5) for i in range(n)]
+    if min(z) < 3:
+        return None
+    x, p, out, vals = float(z[0]), 25.0, "", []
+    for m in z:
+        x -= v if m is not z[0] else 0
+        p += 1
+        k = p / (p + 16)
+        x += k * (m - x)
+        p *= 1 - k
+        b = 100 * _hfall(x, 20, 70)
+        vals += [x, b]
+        out += f"measured {m}, estimate {x:.1f}, brake {b:.1f}%\n"
+    if _hb(vals, 1) or len(set(z)) < n or z.count(z[0]) > 1:
+        return None
+    code = _put(r'''@fall@
+int main(void) {
+    const double measured[] = {@z@};    /* simulated distance sensor in cm */
+    const double way = @v@;                          /* the robot drives this far per step */
+    double x = measured[0], p = 25;                 /* estimate and its variance */
+    for (int i = 0; i < (int)(sizeof measured / sizeof measured[0]); i++) {
+        x -= i > 0 ? way : 0;                       /* part 1: predict, then correct */
+        p += 1;
+        double trust = p / (p + 16);
+        x += trust * (measured[i] - x);
+        p *= 1 - trust;
+        double near = falling(x, 20, 70);           /* part 2: near below 20, far above 70 */
+        printf("measured %g, estimate %.1f, brake %.1f%%\n", measured[i], x, 100 * near);
+    }
+    return 0;
+}
+''', fall=_HFALL, z=_js(z), v=v)
+    return ([f"Smooth the distance readings {_js(z)} cm with a Kalman filter that knows the robot moves {v} cm per step, and brake with a fuzzy rule (near below 20, far above 70 cm).", f"Combine a Kalman filter and fuzzy braking for a small robot: readings {_js(z)}, {v} cm per step.", "Combine a Kalman filter and fuzzy braking in C."], "stdio.h",
+            ["Part 1, estimation: predict the new distance from the known motion.", "Correct it with the measurement, depending on both uncertainties.", "Part 2, fuzzy control: compute how near the obstacle is.", "Brake in proportion to this degree."], code,
+            f"The sensor jumps by a few centimeters, and a brake that follows it directly would jerk. The Kalman filter first predicts that the distance shrinks by {v} cm and then mixes in the measurement. Its output is smooth, so the fuzzy rule after it changes the brake smoothly too, up to {b:.1f}% at the end. The order matters: filtering the brake value instead would delay the reaction, while the filter here already knows about the motion. For a real vehicle, an independent emergency stop would still be needed.", "", out)
+
+
+def hy_text_learn(R):
+    good, bad = ["great", "nice", "useful", "happy"], ["broken", "slow", "awful", "sad"]
+    voc = R.sample(good, 2) + R.sample(bad, 2)
+    d = [(f"{voc[0]} {R.choice(['lamp', 'chair'])}", 1), (f"{voc[1]} {R.choice(['clock', 'cup'])}", 1), (f"{voc[2]} {R.choice(['lamp', 'cup'])}", 0), (f"{voc[3]} {R.choice(['chair', 'clock'])}", 0)]
+    R.shuffle(d)
+    q = f"{R.choice(voc[:2])} and {R.choice(voc)} table" if R.random() < 0.5 else f"{R.choice(voc)} table"
+    ep = R.choice([50, 100, 200])
+    vec = lambda t: [t.split().count(w) for w in voc]
+    w, b = [0.0] * 4, 0.0
+    for _ in range(ep):
+        for t, y in d:
+            x = vec(t)
+            z = b
+            for i in range(4):
+                z += w[i] * x[i]
+            e = _hs(z) - y
+            for i in range(4):
+                w[i] -= 0.5 * e * x[i]
+            b -= 0.5 * e
+    z = b
+    for i, c in enumerate(vec(q)):
+        z += w[i] * c
+    p = _hs(z)
+    if _hb(w, 2) or _hb([p], 3) or abs(p - 0.5) < 0.05 or any(abs(v) < 0.006 for v in w):
+        return None
+    code = _put(r'''#define WORDS 4
+
+static const char *word[WORDS] = {@voc@};
+
+void count_words(const char *text, double *x) {     /* part 1: text to numbers */
+    char copy[64];
+    memset(x, 0, WORDS * sizeof *x);
+    snprintf(copy, sizeof copy, "%s", text);
+    for (char *t = strtok(copy, " "); t != NULL; t = strtok(NULL, " ")) {
+        for (int i = 0; i < WORDS; i++) {
+            x[i] += strcmp(t, word[i]) == 0;
+        }
+    }
+}
+
+double predict(const double *w, double b, const double *x) {        /* part 2: numbers to probability */
+    for (int i = 0; i < WORDS; i++) {
+        b += w[i] * x[i];
+    }
+    return 1 / (1 + exp(-b));
+}
+
+int main(void) {
+    static const char *text[] = {@t@};
+    const int good[] = {@y@};
+    double w[WORDS] = {0}, b = 0, x[WORDS];
+    for (int k = 0; k < 4 * @ep@; k++) {
+        count_words(text[k % 4], x);
+        double error = predict(w, b, x) - good[k % 4];
+        for (int i = 0; i < WORDS; i++) {
+            w[i] -= 0.5 * error * x[i];
+        }
+        b -= 0.5 * error;
+    }
+    for (int i = 0; i < WORDS; i++) {
+        printf("%s %+.2f\n", word[i], w[i]);
+    }
+    count_words("@q@", x);
+    printf("good with probability %.3f\n", predict(w, b, x));
+    return 0;
+}
+''', voc=", ".join(f'"{v}"' for v in voc), t=", ".join(f'"{t}"' for t, _ in d), y=_js(y for _, y in d), ep=ep, q=q)
+    ex = "; ".join(f'"{t}" is {"good" if y else "bad"}' for t, y in d)
+    return ([f'Turn short reviews into word counts and train a logistic regression on them for {ep} epochs, then rate "{q}". Examples: {ex}. Words: {", ".join(voc)}.', f'Combine a bag of words with logistic regression to judge "{q}" ({ep} epochs, words {", ".join(voc)}; {ex}).', "Combine word counts and logistic regression in C."], "stdio.h string.h math.h",
+            ["Part 1, language: count each vocabulary word in the text.", "Part 2, learning: compute a probability from the counts with the sigmoid.", "Move the weights against the error, over and over.", "Rate the new text with the learned weights."], code,
+            f'A learning method needs numbers, so the first part turns each review into {len(voc)} counts. The second part never sees a word, only these counts and the labels. After {ep} epochs, "{voc[0]}" has the weight {w[0]:+.2f} and "{voc[2]}" {w[2]:+.2f}, so the program found out by itself which words are friendly. The new text gets {p:.3f}. Words outside the vocabulary, such as table, are lost in the first part, and no amount of training in the second can bring them back.', "", "".join(f"{a} {c:+.2f}\n" for a, c in zip(voc, w)) + f"good with probability {p:.3f}\n")
+
+
+def hy_agent_facts(R):
+    it = R.sample(["lamp", "chair", "rope", "clock", "basket", "blanket"], 3)
+    pr = [R.randint(4, 40) for _ in it]
+    a = R.randrange(3)
+    n, have = R.randint(2, 6), R.randint(20, 200)
+    miss = R.random() < 0.25
+    ask = R.choice([x for x in ["tent", "piano", "mirror"]]) if miss else it[a]
+    docs = [f"the {x} costs {p} coins" for x, p in zip(it, pr)]
+    tot = n * pr[a]
+    out = f"search: {ask}\n" + ("found nothing\nanswer: I cannot find the price\n" if miss else f"found: {docs[a]}\ncalculate: {n} * {pr[a]} = {tot}\nanswer: " + (f"yes, {have - tot} coins are left\n" if tot <= have else f"no, {tot - have} coins are missing\n"))
+    code = _put(r'''static const char *document[] = {
+@docs@
+};
+
+const char *search(const char *word) {              /* tool 1: look up a text */
+    for (int i = 0; i < (int)(sizeof document / sizeof document[0]); i++) {
+        if (strstr(document[i], word) != NULL) {
+            return document[i];
+        }
+    }
+    return NULL;
+}
+
+int first_number(const char *text) {                /* read the fact out of the text */
+    while (*text != '\0' && !isdigit((unsigned char)*text)) {
+        text++;
+    }
+    return atoi(text);
+}
+
+int main(void) {
+    const char *item = "@ask@", *found = NULL;
+    const int count = @n@, coins = @have@;
+    int total = -1;
+    for (int step = 0; step < 5; step++) {          /* the agent decides from what it knows */
+        if (found == NULL) {
+            printf("search: %s\n", item);
+            found = search(item);
+            if (found == NULL) {
+                puts("found nothing\nanswer: I cannot find the price");
+                return 0;
+            }
+            printf("found: %s\n", found);
+        } else if (total < 0) {
+            total = count * first_number(found);    /* tool 2: calculator */
+            printf("calculate: %d * %d = %d\n", count, first_number(found), total);
+        } else if (total <= coins) {
+            printf("answer: yes, %d coins are left\n", coins - total);
+            return 0;
+        } else {
+            printf("answer: no, %d coins are missing\n", total - coins);
+            return 0;
+        }
+    }
+    return 1;
+}
+''', docs=_hrows(docs, 4), ask=ask, n=n, have=have)
+    return ([f"Write an agent that looks up a price in documents and then calculates whether {have} coins are enough for {n} x {ask}. Documents: {'; '.join(docs)}.", f"Combine document search, a calculator and an agent loop: can I buy {n} x {ask} with {have} coins? Facts: {'; '.join(docs)}.", "Combine retrieval and tool use in a small agent in C."], "stdio.h string.h stdlib.h ctype.h",
+            ["Part 1, retrieval: search the documents for the item.", "Read the number out of the text that was found.", "Part 2, tool use: let a calculator multiply.", "Part 3, agent loop: choose the next step from what is known, at most 5 steps."], code,
+            "Three ideas work together here. Retrieval supplies the fact, so nothing has to be guessed. The calculator does the arithmetic exactly, which language models often get wrong. The loop connects both: it looks at what is still missing and picks the next tool. " + (f"No document mentions a {ask}, so the agent stops and says so. An invented price would have led to a precise but worthless calculation." if miss else f"The search finds \"{docs[a]}\", and {n} * {pr[a]} = {tot} is compared with {have}. If the document were wrong, the answer would be wrong too, so sources should be shown with the result."), "", out)
+
+
+def hy_newton_logit(R):
+    xs = R.sample(range(-5, 6), 6)
+    ys = [int(x + R.choice([-3, -2, 0, 2, 3]) > 0) for x in xs]
+    w, out, vals = 0.0, "", []
+    for i in range(1, 7):
+        g = h = 0.0
+        for x, y in zip(xs, ys):
+            p = _hs(w * x)
+            g += (p - y) * x
+            h += p * (1 - p) * x * x
+        if h < 1e-3:
+            return None
+        w -= g / h
+        vals += [w, g]
+        out += f"step {i}: gradient {g:.4f}, w {w:.4f}\n"
+        if abs(g) < 1e-3:
+            break
+    else:
+        return None
+    if _hb(vals, 4) or any(abs(v) < 6e-5 for v in vals) or i < 3:
+        return None
+    code = _put(r'''#define N 6
+
+int main(void) {
+    const double x[N] = {@x@};
+    const int y[N] = {@y@};
+    double w = 0;
+    for (int step = 1; step <= 6; step++) {
+        double g = 0, h = 0;
+        for (int i = 0; i < N; i++) {
+            double p = 1 / (1 + exp(-w * x[i]));    /* the model: logistic regression */
+            g += (p - y[i]) * x[i];                 /* first derivative of the loss */
+            h += p * (1 - p) * x[i] * x[i];         /* second derivative, the 1 x 1 Hessian */
+        }
+        w -= g / h;                                 /* Newton's method instead of a learning rate */
+        printf("step %d: gradient %.4f, w %.4f\n", step, g, w);
+        if (fabs(g) < 1e-3) {
+            break;
+        }
+    }
+    return 0;
+}
+''', x=_js(xs), y=_js(ys))
+    return ([f"Fit a logistic regression with one weight to x = {_js(xs)}, labels {_js(ys)}, using Newton's method instead of gradient descent.", f"Combine Newton's method and logistic regression: x = {_js(xs)}, y = {_js(ys)}, stop when the gradient is below 0.001.", "Train a logistic regression with Newton's method in C."], "stdio.h math.h",
+            ["Part 1, machine learning: predict with the sigmoid and compute the gradient of the loss.", "Part 2, calculus: compute the second derivative as well.", "Part 3, numerical analysis: step by gradient divided by second derivative.", "Stop when the gradient is almost 0."], code,
+            f"Machine learning supplies the function to minimize, calculus its two derivatives, and numerical analysis the step. Where gradient descent needs a learning rate and often hundreds of steps, the second derivative tells how far to go, and {i} steps are enough here to reach w = {w:.4f}. The loss is a bowl without other low points, which makes Newton's method safe in this case. With many weights the second derivatives form a matrix, the Hessian, and solving with it gets expensive, so large networks use cheaper optimizers.", "", out)
+
+
+def hy_quality(R):
+    ref = [R.randint(9, 12) for _ in range(6)]
+    w = R.randint(9, 11)
+    rows, sizes = [], []
+    size = R.choice([sum(ref) // 6, sum(ref) // 6 + R.randint(-1, 1), R.randint(3, 6), R.randint(16, 20)])
+    g = [["."] * w for _ in range(4)]
+    k = 0
+    for c in range(1, w - 1):
+        for r in range(4):
+            if k < size:
+                g[r][c] = "#"
+                k += 1
+    m = ["".join(r) for r in g]
+    mean = sum(ref) / 6
+    var = sum((v - mean) ** 2 for v in ref) / 5
+    if var < 0.3:
+        return None
+    sd = math.sqrt(var)
+    z = (k - mean) / sd
+    ok = abs(z) <= 3
+    if _hb([mean, sd, z], 2) or abs(abs(z) - 3) < 0.05 or abs(z) < 0.006:
+        return None
+    code = _put(r'''#define H 4
+#define W @w@
+
+static volatile uint8_t gate;                       /* simulated output: 1 pushes the part off the belt */
+
+int main(void) {
+    static const char *image[H] = {
+@m@
+    };
+    const double good[6] = {@ref@};       /* areas of six good parts */
+    int area = 0;
+    for (int i = 0; i < H * W; i++) {               /* part 1: measure the part in the image */
+        area += image[i / W][i % W] == '#';
+    }
+    double mean = 0, var = 0;
+    for (int i = 0; i < 6; i++) {                   /* part 2: what is normal? */
+        mean += good[i] / 6;
+    }
+    for (int i = 0; i < 6; i++) {
+        var += (good[i] - mean) * (good[i] - mean) / 5;
+    }
+    double z = (area - mean) / sqrt(var);
+    gate = fabs(z) > 3;                             /* part 3: act */
+    printf("area %d, mean %.2f, deviation %.2f, z %.2f\n%s\n", area, mean, sqrt(var), z, gate ? "push off" : "keep");
+    return 0;
+}
+''', w=w, m=_hrows(m), ref=_js(ref))
+    return ([f"Check a part on a conveyor belt: count its pixels in the image {' '.join(m)}, compare the area with the good parts {_js(ref)} by z-score and push it off if it is more than 3 deviations away.", f"Combine image measurement, statistics and a simulated belt gate: image {' '.join(m)}, areas of good parts {_js(ref)}, limit 3 deviations.", "Combine image measurement and statistics for quality control in C."], "stdio.h stdint.h math.h",
+            ["Part 1, image: count the pixels of the part.", "Part 2, statistics: compute mean and deviation of good parts and the z-score of this one.", "Part 3, hardware: set the gate if the z-score is beyond 3."], code,
+            f"The camera part delivers one measurement, {k} pixels. Whether that is good cannot be seen from the number alone, so statistics supplies the scale: good parts have {mean:.2f} pixels on average with a deviation of {sd:.2f}. This part lies {abs(z):.2f} deviations {'below' if z < 0 else 'above'} the mean, so it is " + ("kept. " if ok else "pushed off. ") + "The limit of 3 is a compromise: a lower one throws away good parts, and a higher one lets bad ones pass. Six good parts are few for a reliable deviation, so a real system would measure many more.", "",
+            f"area {k}, mean {mean:.2f}, deviation {sd:.2f}, z {z:.2f}\n{'keep' if ok else 'push off'}\n")
+
+
+def hy_filter_switch(R):
+    on, off = R.choice([(8, 5), (7, 4), (30, 26), (60, 50)])
+    a = R.choice([0.25, 0.5, 0.2])
+    x, v = [], float(off + 1)
+    for _ in range(R.randint(8, 11)):
+        v += R.choice([1.2, 0.8, -0.6]) if len(x) < 6 else -1.3
+        x.append(round(v + R.choice([-1, 0, 0, 1, 3]), 1))
+    y, run, raw, cy, cr, out, vals = x[0], False, False, 0, 0, "", []
+    for s in x:
+        y += a * (s - y)
+        n = True if y >= on else False if y <= off else run
+        cy += n != run
+        run = n
+        m = s >= (on + off) / 2
+        cr += m != raw
+        raw = m
+        vals.append(y)
+        out += f"{s:.1f} -> {y:.2f} {'on' if run else 'off'}\n"
+    if _hb(vals, 2) or cy == 0 or cr <= cy or any(abs(q - on) < 1e-6 or abs(q - off) < 1e-6 for q in vals):
+        return None
+    pole = 1 - a
+    code = _put(r'''int main(void) {
+    const double sensor[] = {@x@};
+    const double a = @a@;                          /* y[n] = y[n-1] + a (x[n] - y[n-1]) */
+    double y = sensor[0];
+    int on = 0, raw = 0, switched = 0, switched_raw = 0;
+    for (int i = 0; i < (int)(sizeof sensor / sizeof sensor[0]); i++) {
+        y += a * (sensor[i] - y);                   /* part 1: digital low-pass filter */
+        int next = y >= @on@ ? 1 : y <= @off@ ? 0 : on;      /* part 2: two limits */
+        switched += next != on;
+        on = next;
+        int simple = sensor[i] >= @mid@;              /* for comparison: raw value, one limit */
+        switched_raw += simple != raw;
+        raw = simple;
+        printf("%.1f -> %.2f %s\n", sensor[i], y, on ? "on" : "off");
+    }
+    printf("filter pole %.2f\nswitches: %d instead of %d\n", 1 - a, switched, switched_raw);
+    return 0;
+}
+''', x=_js(x), a=a, on=on, off=off, mid=f"{(on + off) / 2:g}")
+    return ([f"Smooth the noisy sensor values {_js(x)} with a digital low-pass filter (factor {a}) and switch a cooler on at {on} and off at {off}. Compare it with the raw signal and a single limit.", f"Combine a digital filter and hysteresis for a cooling device: values {_js(x)}, factor {a}, limits {on} and {off}.", "Combine a digital filter and hysteresis in C."], "stdio.h",
+            ["Part 1, signals: move the filtered value a part of the way toward each sample.", "Part 2, device control: switch on at the upper limit and off at the lower one.", "Count the switching.", "Compare with a single limit on the raw values."], code,
+            f"Both parts fight unnecessary switching, but in different ways. The filter removes quick noise: in the language of the z-transform it has one pole at {pole:.2f}, inside the unit circle, so it is stable. The two limits ignore slow swings between {off} and {on}. Together the device switches {'once' if cy == 1 else str(cy) + ' times'}, while the raw signal with one limit would switch {cr} times. The price is a short delay, because the filtered value follows late. For a cooler that is harmless, for a safety switch it would not be.", "",
+            out + f"filter pole {pole:.2f}\nswitches: {cy} instead of {cr}\n")
+
+
+def hy_learn_heater(R):
+    n, goal = 7, R.randint(3, 4)
+    ep, seed = R.choice([200, 300, 500]), R.randint(1, 9999)
+    s = seed
+    def rnd():
+        nonlocal s
+        s = (s * 1664525 + 1013904223) & 0xFFFFFFFF
+        return s >> 16
+    Q = [[0.0, 0.0] for _ in range(n)]
+    for _ in range(ep):
+        t = rnd() % n
+        for _ in range(10):
+            a = rnd() % 2 if rnd() % 100 < 20 else int(Q[t][1] > Q[t][0])
+            u = min(n - 1, t + 1) if a else max(0, t - 1)
+            r = 1 if u == goal else -abs(u - goal) * 0.1
+            Q[t][a] += 0.2 * (r + 0.8 * max(Q[u]) - Q[t][a])
+            t = u
+    if any(abs(q[1] - q[0] - 0.01) < 0.002 for q in Q):
+        return None
+    pol = [int(q[1] > q[0] + 0.01) for q in Q]
+    if any(pol[i] != 1 for i in range(goal)) or any(pol[i] != 0 for i in range(goal + 1, n)):
+        return None
+    code = _put(r'''#define LEVELS @n@                                    /* 15, 17, 19, ... degrees */
+#define GOAL @g@
+
+static uint32_t state = @seed@;
+
+unsigned next_random(void) {
+    state = state * 1664525u + 1013904223u;
+    return state >> 16;
+}
+
+int room(int t, int heater) {                       /* simulated room: one level up or down */
+    t += heater ? 1 : -1;
+    return t < 0 ? 0 : t >= LEVELS ? LEVELS - 1 : t;
+}
+
+int main(void) {
+    double q[LEVELS][2] = {{0}};                    /* value of heater off and on at each level */
+    for (int episode = 0; episode < @ep@; episode++) {
+        int t = (int)(next_random() % LEVELS);
+        for (int step = 0; step < 10; step++) {
+            int act = next_random() % 100 < 20 ? (int)(next_random() % 2) : q[t][1] > q[t][0];
+            int u = room(t, act);
+            double reward = u == GOAL ? 1 : -0.1 * abs(u - GOAL);
+            double best = q[u][0] > q[u][1] ? q[u][0] : q[u][1];
+            q[t][act] += 0.2 * (reward + 0.8 * best - q[t][act]);
+            t = u;
+        }
+    }
+    for (int t = 0; t < LEVELS; t++) {              /* on only if it is clearly better */
+        printf("%d degrees: heater %s\n", 15 + 2 * t, q[t][1] > q[t][0] + 0.01 ? "on" : "off");
+    }
+    return 0;
+}
+''', n=n, g=goal, seed=seed, ep=ep)
+    return ([f"Let a room heater learn with Q-learning when to switch on, so that the room stays at {15 + 2 * goal} degrees ({ep} episodes, seed {seed}), and print the learned rule for each temperature.", f"Combine reinforcement learning and a simulated heater: 7 temperature levels from 15 degrees, goal {15 + 2 * goal}, {ep} episodes, seed {seed}.", "Train a heater controller with Q-learning in C."], "stdio.h stdint.h stdlib.h",
+            ["Part 1, device: simulate a room that gets warmer or colder by one level.", "Part 2, learning: try the heater on and off and collect rewards near the goal.", "Improve the value of each action from reward and next state.", "Print the better action per temperature."], code,
+            f"Nobody tells the program that a heater warms the room. It tries both actions, gets a reward of 1 at {15 + 2 * goal} degrees and a small penalty elsewhere, and after {ep} episodes the table holds a sensible rule: on below the goal, off above it. At the goal both actions are about equally good, so the heater stays off unless switching on is clearly better. The simulation makes this possible, because a real room would need months for so many tries. On the device, only the finished table is needed, which fits into a few bytes. A hard temperature limit must still exist outside of the learned part.", "",
+            "".join(f"{15 + 2 * i} degrees: heater {'on' if a else 'off'}\n" for i, a in enumerate(pol)))
+
+
+def hy_edge_line(R):
+    h, w = 5, R.randint(9, 11)
+    b0, m0 = R.randint(2, 4), R.choice([-0.5, 0.5, 1, 0, 1])
+    e = [int(b0 + m0 * r) + R.choice([0, 0, 1]) for r in range(h)]
+    if min(e) < 1 or max(e) > w - 2:
+        return None
+    img = [[R.randint(0, 2) + (20 if c >= e[r] else 0) for c in range(w)] for r in range(h)]
+    pos = []
+    for r in img:
+        d = [abs(r[c] - r[c - 1]) for c in range(1, w)]
+        pos.append(d.index(max(d)) + 1)
+    mr, mc = 2.0, sum(pos) / h
+    sl = sum((r - mr) * (p - mc) for r, p in enumerate(pos)) / 10
+    ang = math.atan(sl) * 180 / math.pi
+    if _hb([sl, mc - 2 * sl], 2) or _hb([ang], 1) or 0 < abs(sl) < 0.006 or abs(mc - 2 * sl) < 0.006:
+        return None
+    ang, sl = ang + 0.0, sl + 0.0
+    act = "turn right" if ang > 5 else "turn left" if ang < -5 else "straight on"
+    if abs(abs(ang) - 5) < 0.2:
+        return None
+    code = _put(r'''#define H 5
+#define W @w@
+
+int main(void) {
+    const int image[H][W] = {                       /* dark floor on the left, bright wall on the right */
+@rows@
+    };
+    int edge[H];
+    for (int r = 0; r < H; r++) {                   /* part 1: the largest jump in each row */
+        int most = -1;
+        for (int c = 1; c < W; c++) {
+            int jump = abs(image[r][c] - image[r][c - 1]);
+            if (jump > most) {
+                most = jump;
+                edge[r] = c;
+            }
+        }
+        printf("%d%s", edge[r], r < H - 1 ? " " : "\n");
+    }
+    double mr = (H - 1) / 2.0, mc = 0, up = 0, down = 0;
+    for (int r = 0; r < H; r++) {                   /* part 2: a straight line through the edge points */
+        mc += (double)edge[r] / H;
+    }
+    for (int r = 0; r < H; r++) {
+        up += (r - mr) * (edge[r] - mc);
+        down += (r - mr) * (r - mr);
+    }
+    double slope = up / down, angle = atan(slope) * 180 / acos(-1);
+    slope = fabs(slope) < 1e-9 ? 0 : slope;
+    angle = fabs(angle) < 1e-9 ? 0 : angle;
+    printf("column = %.2f * row + %.2f, angle %.1f\n", slope, mc - slope * mr, angle);
+    puts(angle > 5 ? "turn right" : angle < -5 ? "turn left" : "straight on");      /* part 3: act */
+    return 0;
+}
+''', w=w, rows=_grid(img))
+    return ([f"Find the edge of a wall in each row of the image {'; '.join(_js(r, ' ') for r in img)}, fit a straight line through the edge points and decide how a robot should turn (limit 5 degrees).", f"Combine edge detection, a least squares line and a steering decision for the image {'; '.join(_js(r, ' ') for r in img)}.", "Combine edge detection and line fitting for a robot in C."], "stdio.h stdlib.h math.h",
+            ["Part 1, computer vision: find the largest brightness jump of each row.", "Part 2, statistics: fit a line through the five edge points by least squares.", "Part 3, robotics: turn if the angle of the line is above 5 degrees."], code,
+            f"Each part makes the data smaller: {h * w} pixels become five columns ({_js(pos)}), five columns become a slope and an offset, and those become one action. Single edge points can be off by a pixel, and the line averages this out. The angle of {ang:.1f} degrees leads to \"{act}\". If one row had no real edge, its point would be random and pull the line away, so a careful version would ignore rows with a small jump.", "",
+            _js(pos, " ") + f"\ncolumn = {sl:.2f} * row + {mc - 2 * sl:.2f}, angle {ang:.1f}\n{act}\n")
+
+
+def hy_tiny_net(R):
+    n = 5
+    kind = R.choice(["row", "column"])
+    k = R.randint(1, 3)
+    m = [[(9 if (r if kind == "row" else c) == k else 0) + R.randint(0, 1) for c in range(n)] for r in range(n)]
+    if R.random() < 0.3:
+        m[R.randrange(n)][R.randrange(n)] = 5
+    K = [("row", [-1, -1, 2, 2, -1, -1]), ("column", None)]
+    row = col = 0
+    for r in range(n - 2):
+        for c in range(n - 1):
+            v = 2 * (m[r + 1][c] + m[r + 1][c + 1]) - m[r][c] - m[r][c + 1] - m[r + 2][c] - m[r + 2][c + 1]
+            row = max(row, v)
+    for r in range(n - 1):
+        for c in range(n - 2):
+            v = 2 * (m[r][c + 1] + m[r + 1][c + 1]) - m[r][c] - m[r + 1][c] - m[r][c + 2] - m[r + 1][c + 2]
+            col = max(col, v)
+    s = row - col
+    if abs(s) < 6:
+        return None
+    p = _hs(s / 8)
+    if _hb([p], 3):
+        return None
+    ans = "horizontal" if s > 0 else "vertical"
+    code = _put(r'''#define N 5
+
+static const int8_t kernel[2][3][3] = {             /* 8-bit weights: one filter per direction */
+    {{-1, -1, 0}, {2, 2, 0}, {-1, -1, 0}},
+    {{-1, 2, -1}, {-1, 2, -1}, {0, 0, 0}}
+};
+
+int main(void) {
+    const uint8_t image[N][N] = {
+@rows@
+    };
+    int32_t top[2] = {0};
+    for (int k = 0; k < 2; k++) {                   /* convolution, ReLU and max pooling in one loop */
+        int h = k == 0 ? 3 : 2, w = k == 0 ? 2 : 3;
+        for (int r = 0; r + h <= N; r++) {
+            for (int c = 0; c + w <= N; c++) {
+                int32_t sum = 0;
+                for (int i = 0; i < h * w; i++) {
+                    sum += kernel[k][i / w][i % w] * image[r + i / w][c + i % w];
+                }
+                top[k] = sum > top[k] ? sum : top[k];
+            }
+        }
+    }
+    double p = 1 / (1 + exp(-(top[0] - top[1]) / 8.0));     /* output neuron */
+    printf("row filter %d, column filter %d\n", (int)top[0], (int)top[1]);
+    printf("%s (horizontal %.3f)\n", p > 0.5 ? "horizontal" : "vertical", p);
+    return 0;
+}
+''', rows=_grid(m))
+    return ([f"Decide with a tiny convolutional network with 8-bit weights whether the 5 x 5 image {'; '.join(_js(r, ' ') for r in m)} shows a horizontal or a vertical bar.", f"Combine image filters, a small neural network and integer arithmetic for a microcontroller: classify the bar in {'; '.join(_js(r, ' ') for r in m)}.", "Run a tiny convolutional network with 8-bit weights in C."], "stdio.h stdint.h math.h",
+            ["Part 1, image processing: slide one filter for rows and one for columns over the image.", "Part 2, deep learning: keep the largest answer of each filter and compare them in an output neuron.", "Part 3, embedded: store weights in 8 bits and add up in 32 bits."], code,
+            f"The filters are ordinary line detectors, and the network structure turns them into a decision. The row filter answers with {row} and the column filter with {col}, wherever the bar lies, because pooling keeps only the strongest place. The output neuron compares both and says {ans} with {p if s > 0 else 1 - p:.3f}. Weights in bytes and sums in whole numbers suit a small chip without floating point; only the last line uses a real number, and comparing the two sums would even avoid that. Here the weights were chosen by hand, while training would find them from examples.", "",
+            f"row filter {row}, column filter {col}\n{ans} (horizontal {p:.3f})\n")
+
+
+def hy_language_model(R):
+    base = R.choice(["abacabad", "banabana", "lalaluli", "tatotatu", "momamimo", "rororaru", "sasisusa", "nanunina"])
+    txt = base * 2
+    v = sorted(set(txt))
+    T = R.choice([0.5, 1.0, 2.0])
+    test = R.choice([base[1:6], base[2:7], base[::-1][:5]])
+    start = R.choice(v)
+    V = len(v)
+    cnt = {a: {b: 1 for b in v} for a in v}
+    for a, b in zip(txt, txt[1:]):
+        cnt[a][b] += 1
+    ls = 0.0
+    for a, b in zip(test, test[1:]):
+        ls -= math.log(cnt[a][b] / sum(cnt[a].values()))
+    pp = math.exp(ls / (len(test) - 1))
+    s, gen, cur, seed = 0, start, start, R.randint(1, 9999)
+    s = seed
+    for _ in range(8):
+        w = [cnt[cur][b] ** (1 / T) for b in v]
+        tot = 0.0
+        for x in w:
+            tot += x
+        s = (s * 1664525 + 1013904223) & 0xFFFFFFFF
+        r = (s >> 16) / 65536.0 * tot
+        i = 0
+        while i < V - 1 and r >= w[i]:
+            if abs(r - w[i]) < 1e-9:
+                return None
+            r -= w[i]
+            i += 1
+        cur = v[i]
+        gen += cur
+    if _hb([pp], 3):
+        return None
+    code = _put(r'''#define V @V@
+
+static const char letter[] = "@v@";
+static int count[V][V], total[V];
+
+int id(char c) {
+    return (int)(strchr(letter, c) - letter);
+}
+
+int main(void) {
+    const char *text = "@t@", *test = "@q@";
+    for (int i = 0; i < V * V; i++) {
+        count[i / V][i % V] = 1;                    /* start at 1: nothing is impossible */
+        total[i / V]++;
+    }
+    for (const char *p = text; p[1] != '\0'; p++) { /* part 1: count which letter follows which */
+        count[id(p[0])][id(p[1])]++;
+        total[id(p[0])]++;
+    }
+    double loss = 0;
+    int n = 0;
+    for (const char *p = test; p[1] != '\0'; p++, n++) {    /* part 2: measure the model */
+        loss -= log((double)count[id(p[0])][id(p[1])] / total[id(p[0])]);
+    }
+    printf("perplexity %.3f of at most about %d\n", exp(loss / n), V);
+    uint32_t state = @seed@;                          /* part 3: write new text */
+    int now = id('@s@');
+    putchar(letter[now]);
+    for (int k = 0; k < 8; k++) {
+        double weight[V], sum = 0;
+        for (int i = 0; i < V; i++) {
+            weight[i] = pow(count[now][i], 1 / @T@);  /* temperature @T@ */
+            sum += weight[i];
+        }
+        state = state * 1664525u + 1013904223u;
+        double r = (state >> 16) / 65536.0 * sum;
+        now = 0;
+        while (now < V - 1 && r >= weight[now]) {
+            r -= weight[now++];
+        }
+        putchar(letter[now]);
+    }
+    putchar('\n');
+    return 0;
+}
+''', V=V, v="".join(v), t=txt, q=test, seed=seed, s=start, T=T).replace(" of at most about %d\\n\", exp(loss / n), V)", "\\n\", exp(loss / n))")
+    return ([f'Train a letter model on "{txt}", measure its perplexity on "{test}" and generate 8 letters after "{start}" with temperature {T} (seed {seed}).', f'Combine letter counts, probability and sampling into a tiny language model: text "{txt}", test "{test}", start "{start}", temperature {T}, seed {seed}.', "Train, measure and sample a tiny language model in C."], "stdio.h stdint.h string.h math.h",
+            ["Part 1, language: count which letter follows which, starting at 1.", "Part 2, probability: turn the counts into a perplexity on a test text.", "Part 3, generation: bend the counts by the temperature and draw the next letter.", "Continue from the drawn letter."], code,
+            f"One table serves all three parts. Divided by its row sum, a count is a probability, which the second part uses to measure how surprised the model is: {pp:.3f}, where guessing among all {V} letters would give {V}. The third part raises the counts to the power 1 / {T}, which does the same as dividing scores by the temperature, and draws from the result. " + ("A temperature below 1 makes frequent pairs even more frequent. " if T < 1 else "A temperature of 1 leaves the learned chances as they are. " if T == 1 else "A temperature above 1 gives rare pairs a better chance. ") + "Starting the counts at 1 matters for both: otherwise an unseen pair would have the probability 0 and an endless loss.", "", f"perplexity {pp:.3f}\n{gen}\n")
+
+
+def hy_traffic(R):
+    n = R.randint(9, 12)
+    x = [R.randint(18, 30) for _ in range(n)]
+    at = R.randint(5, n - 2)
+    x[at] = R.randint(70, 140)
+    lim = R.choice([3, 4])
+    m, s, k, out = 0.0, 0.0, 0, ""
+    vals, hits = [], []
+    for i, v in enumerate(x):
+        if k >= 4:
+            sd = math.sqrt(s / (k - 1))
+            bound = m + lim * sd
+            vals.append(bound)
+            if v > bound:
+                out += f"second {i}: {v} packets, limit {bound:.1f}, slowed down\n"
+                hits.append(i)
+                continue
+            if abs(v - bound) < 0.01:
+                return None
+        k += 1
+        d = v - m
+        m += d / k
+        s += d * (v - m)
+    if hits != [at] or _hb(vals + [m], 1):
+        return None
+    code = _put(r'''int main(void) {
+    const int packets[] = {@x@};   /* per second, from one device */
+    double mean = 0, squares = 0;
+    int n = 0, alarms = 0;
+    for (int t = 0; t < (int)(sizeof packets / sizeof packets[0]); t++) {
+        double x = packets[t];
+        if (n >= 4) {                               /* part 2: is this value unusual? */
+            double limit = mean + @lim@ * sqrt(squares / (n - 1));
+            if (x > limit) {
+                printf("second %d: %d packets, limit %.1f, slowed down\n", t, packets[t], limit);
+                alarms++;                           /* part 3: here the router would limit the device */
+                continue;                           /* do not learn from the outlier */
+            }
+        }
+        n++;                                        /* part 1: running mean and variance */
+        double d = x - mean;
+        mean += d / n;
+        squares += d * (x - mean);
+    }
+    printf("normal traffic %.1f packets, %d alarm%s\n", mean, alarms, alarms == 1 ? "" : "s");
+    return 0;
+}
+''', x=_js(x), lim=lim)
+    return ([f"Let a router learn the normal traffic of a device from {_js(x)} packets per second and slow it down when a value is more than {lim} deviations above the mean.", f"Combine running statistics and router control: packets per second {_js(x)}, alarm above mean plus {lim} deviations.", "Detect unusual traffic in a router with running statistics in C."], "stdio.h math.h",
+            ["Part 1, statistics: update mean and variance with each value, without storing them all.", f"Part 2, decision: compare with mean plus {lim} deviations after 4 values.", "Part 3, router: slow the device down and leave the outlier out of the statistics."], code,
+            f"A fixed limit would be wrong for most devices, because a camera sends far more than a light bulb. So the statistics part learns what is normal, and it needs only three numbers in memory, which suits a small router. In second {at} the value {x[at]} is far above everything before, and the decision part reports it. Leaving it out of the statistics is important: otherwise one attack would raise the limit and hide the next. The first 4 values are only learned, since a deviation from so little data means nothing.", "",
+            out + f"normal traffic {m:.1f} packets, 1 alarm\n")
+
+
+def hy_share_power(R):
+    a, b = R.sample([1, 2, 3, 4, 5, 6], 2)
+    P = R.choice([10, 12, 20, 24, 30, 40, 50, 60])
+    x = b * P / (a + b)
+    y = P - x
+    lam = 2 * a * x
+    loss = a * x * x + b * y * y
+    half = (a + b) * P * P / 4
+    if _hb([x, y, lam, loss, half], 2):
+        return None
+    code = _put(r'''double loss(double x, double y) {                   /* heat in the two motors */
+    return @a@ * x * x + @b@ * y * y;
+}
+
+int main(void) {
+    const double need = @P@;                         /* both motors together must give this */
+    double x = need / 2, step = 0.01;
+    for (int i = 0; i < 2000; i++) {                /* part 1: slide along x + y = need */
+        double slope = 2 * @a@ * x - 2 * @b@ * (need - x);
+        x -= step * slope;
+    }
+    double y = need - x;
+    double exact = @b@ * need / (@a@ + @b@);            /* part 2: Lagrange multiplier */
+    printf("search %.2f and %.2f, formula %.2f and %.2f\n", x, y, exact, need - exact);
+    printf("multiplier %.2f and %.2f\n", 2 * @a@ * x, 2 * @b@ * y);
+    printf("loss %.2f instead of %.2f\n", loss(x, y), loss(need / 2, need / 2));
+    return 0;
+}
+''', a=a, b=b, P=P)
+    A, B = "" if a == 1 else a, "" if b == 1 else b
+    return ([f"Share a force of {P} between two robot motors with the losses {A}x^2 and {B}y^2 so that the total loss is smallest. Use gradient descent and check it with a Lagrange multiplier.", f"Minimize {A}x^2 + {B}y^2 under x + y = {P} for two motors, by search and by the Lagrange method.", "Share a load between two motors with a Lagrange multiplier in C."], "stdio.h",
+            ["Part 1, robotics: describe the losses and the force that both motors must give together.", "Part 2, optimization: slide along the condition with gradient descent.", "Part 3, calculus: compute the exact point from the Lagrange condition.", "Compare both and the loss of an even split."], code,
+            f"An even split looks fair, but the second motor loses {'more' if b > a else 'less'} per unit of force, so it should do {'less' if b > a else 'more'}. The Lagrange condition says that at the best point both marginal losses are equal: 2 * {a} * x = 2 * {b} * y. Together with x + y = {P} this gives {x:.2f} and {y:.2f}. The common value {lam:.2f} is the multiplier, and it tells about how much the loss would grow if one more unit of force were needed. The search finds the same point without the formula, so each method checks the other.", "",
+            f"search {x:.2f} and {y:.2f}, formula {x:.2f} and {y:.2f}\nmultiplier {lam:.2f} and {lam:.2f}\nloss {loss:.2f} instead of {half:.2f}\n")
+
+
+def hy_dct_code(R):
+    n = 8
+    s, d = R.randint(40, 120), R.randint(-9, 9)
+    x = [s + d * i + R.randint(-2, 2) for i in range(n)]
+    q = R.choice([8, 10, 12, 16])
+    c = []
+    for k in range(n):
+        t = 0.0
+        for i in range(n):
+            t += x[i] * math.cos(math.pi * (i + 0.5) * k / n)
+        c.append(t * math.sqrt((2 if k else 1) / n))
+    z = [int(math.floor(abs(v / q) + 0.5)) * (1 if v >= 0 else -1) for v in c]
+    if any(abs(abs(v / q) % 1 - 0.5) < 1e-6 for v in c):
+        return None
+    y = []
+    for i in range(n):
+        t = 0.0
+        for k in range(n):
+            t += z[k] * q * math.sqrt((2 if k else 1) / n) * math.cos(math.pi * (i + 0.5) * k / n)
+        y.append(t)
+    if _hb(y, 0):
+        return None
+    e = max(abs(a - int(math.floor(b + 0.5))) for a, b in zip(x, y))
+    last = max([i for i, v in enumerate(z) if v] + [-1])
+    if last < 0 or last > 4 or min(y) < 1:
+        return None
+    code = _put(r'''#define N 8
+#define STEP @q@                                     /* larger: smaller data, more error */
+
+double wave(int k, int i) {
+    return sqrt((k ? 2.0 : 1.0) / N) * cos(acos(-1) * (i + 0.5) * k / N);
+}
+
+int main(void) {
+    const int x[N] = {@x@};
+    int z[N], last = -1, worst = 0;
+    for (int k = 0; k < N; k++) {                   /* part 1: transform and round roughly */
+        double sum = 0;
+        for (int i = 0; i < N; i++) {
+            sum += x[i] * wave(k, i);
+        }
+        z[k] = (int)lround(sum / STEP);
+        last = z[k] != 0 ? k : last;
+    }
+    printf("store");                                /* part 2: the zeros at the end need no space */
+    for (int k = 0; k <= last; k++) {
+        printf(" %d", z[k]);
+    }
+    printf(" + %d zeros\nrebuilt", N - 1 - last);
+    for (int i = 0; i < N; i++) {                   /* part 3: undo both steps */
+        double sum = 0;
+        for (int k = 0; k <= last; k++) {
+            sum += z[k] * STEP * wave(k, i);
+        }
+        int y = (int)lround(sum);
+        printf(" %d", y);
+        worst = abs(y - x[i]) > worst ? abs(y - x[i]) : worst;
+    }
+    printf("\nlargest error %d\n", worst);
+    return 0;
+}
+''', q=q, x=_js(x))
+    return ([f"Compress the eight pixels {_js(x)} with a cosine transform, rounding to steps of {q} and dropping the zeros at the end, then rebuild them.", f"Combine a DCT, quantization and run-length coding for {_js(x)} (step {q}) and print the largest error.", "Combine a cosine transform and compression in C."], "stdio.h stdlib.h math.h",
+            [f"Part 1, transform: compute the cosine coefficients and round them to steps of {q}.", "Part 2, compression: store only the values up to the last one that is not 0.", "Part 3, rebuilding: scale back and transform back.", "Measure the largest error."], code,
+            f"None of the parts saves much alone. The transform still gives eight numbers, but for smooth pixels nearly all the content moves to the front. Rounding to steps of {q} turns the small rest into zeros, and only then does the coding pay off: {last + 1} number{'s are' if last else ' is'} stored instead of 8. The rounding is also the only step that loses something, and the largest error is {e}. A larger step saves more space and costs more quality.", "",
+            "store " + _js(z[:last + 1], " ") + f" + {n - 1 - last} zeros\nrebuilt " + " ".join(str(int(math.floor(v + 0.5))) for v in y) + f"\nlargest error {e}\n")
+
+
+def hy_robot_agent(R):
+    n = R.randint(3, 5)
+    jobs = R.sample(["shelf", "desk", "door", "window", "table", "sink"], n)
+    dist = [R.randint(2, 9) for _ in jobs]
+    bat0, full, stop = R.randint(8, 25), 30, R.choice([4, 5])
+    b, i, out, ch = bat0, 0, "", 0
+    left = list(range(n))
+    while left:
+        k = min(left, key=lambda j: (dist[j], j))
+        need = 2 * dist[k]
+        if b - need < stop:
+            if b == full:
+                return None
+            out += f"battery {b}: charge\n"
+            b = full
+            ch += 1
+            continue
+        b -= need
+        left.remove(k)
+        out += f"battery {b + need}: clean {jobs[k]}\n"
+    out += f"done with battery {b}, charges: {ch}\n"
+    code = _put(r'''#define JOBS @n@
+#define FULL 30
+#define RESERVE @stop@
+
+int main(void) {
+    static const char *place[JOBS] = {@p@};
+    const int distance[JOBS] = {@d@};       /* from the charging station */
+    int done[JOBS] = {0}, battery = @b@, charged = 0;
+    for (int step = 0; step < 20; step++) {
+        int next = -1;                              /* part 1, planning: the nearest open job */
+        for (int i = 0; i < JOBS; i++) {
+            if (!done[i] && (next < 0 || distance[i] < distance[next])) {
+                next = i;
+            }
+        }
+        if (next < 0) {
+            printf("done with battery %d, charges: %d\n", battery, charged);
+            return 0;
+        }
+        int need = 2 * distance[next];              /* part 2, checking: there and back */
+        if (battery - need < RESERVE) {
+            printf("battery %d: charge\n", battery);
+            battery = FULL;
+            charged++;
+            continue;                               /* observe again before deciding */
+        }
+        printf("battery %d: clean %s\n", battery, place[next]);     /* part 3, acting */
+        battery -= need;
+        done[next] = 1;
+    }
+    puts("step limit reached");
+    return 1;
+}
+''', n=n, stop=stop, p=", ".join(f'"{x}"' for x in jobs), d=_js(dist), b=bat0)
+    lst = ", ".join(f"{a} {d}" for a, d in zip(jobs, dist))
+    return ([f"Write an agent for a cleaning robot that plans its jobs and watches its battery. Distances: {lst}; battery {bat0} of {full}, reserve {stop}, each unit of distance costs 1.", f"Combine an agent loop with a robot battery model: jobs {lst}, start {bat0}, full {full}, reserve {stop}.", "Combine an agent loop and a cleaning robot in C."], "stdio.h",
+            ["Part 1, planning: choose the nearest open job.", "Part 2, robot model: check that the battery is enough for the way there and back plus a reserve.", "Part 3, acting: clean or charge, then look at the new situation.", "Stop when all jobs are done or after 20 steps."], code,
+            f"The agent part decides what would be good, and the robot part says what is possible. A job is only started if the battery lasts for both ways and a reserve of {stop}, so the robot never gets stranded. It charges {'once' if ch == 1 else 'never' if ch == 0 else str(ch) + ' times'} here. After every action the loop starts again with the new battery level instead of following a list made at the beginning. The step limit catches a job that is so far away that even a full battery is not enough.", "", out)
+
+
+MIXED_KINDS = [(hy_pca_class, 6), (hy_vibration, 5), (hy_camera_steer, 6), (hy_kalman_brake, 5), (hy_text_learn, 6), (hy_agent_facts, 6), (hy_newton_logit, 14), (hy_quality, 5), (hy_filter_switch, 14), (hy_learn_heater, 4), (hy_edge_line, 5), (hy_tiny_net, 5), (hy_language_model, 5), (hy_traffic, 5), (hy_share_power, 3), (hy_dct_code, 5), (hy_robot_agent, 6)]
+
+MIXED_QA = [   # (wordings, the last one kept for the test; answer; entries for ask_wordings())
+    (["How do I combine two topics in one program?", "How should a program with several parts be built?", "What makes a hybrid program easy to test?"],
+     "Give each part one job and decide what passes between them, ideally one number or a small array. Write and test each part alone with known values, then connect them. Name the parts in comments. If the result is wrong, print the values at the connections first, because they show which part to look at.",
+     "@N a hybrid program @V combine two methods in one C program // split a program into parts"),
+    (["How do image processing and robotics work together?", "How does a camera steer a robot?", "How do pixels become a motor speed?"],
+     "The image part turns many pixels into a few numbers, such as the center of a dark line. The control part turns the distance from the middle into two motor speeds. The hardware part writes these speeds to the motors as PWM values. Each step makes the data smaller, and the loop repeats with every new picture.",
+     "@N camera-based steering @V steer a robot with a camera in C"),
+    (["How do a Fourier transform and fuzzy logic fit together?", "How can a machine react to its own vibration?", "Why analyze a signal before controlling a device?"],
+     "The Fourier transform finds out which frequency shakes a machine and how strongly. Fuzzy logic turns this strength into a degree between 0 and 1 and lowers the speed in proportion. The transform answers what happens, and the fuzzy rule answers how much to react. Without the first part, the controller would only see a jumping signal.",
+     "@N vibration control @V combine a Fourier transform with fuzzy logic in C"),
+    (["Why combine PCA with a classifier?", "Can PCA make classification worse?", "What does dimensionality reduction bring before learning?"],
+     "PCA replaces many columns by a few that hold most of the spread, so the classifier needs less data and time and is disturbed less by noise. It does not know the classes, however. If the difference between them lies in a direction with little spread, PCA throws it away. So compare the results with and without it.",
+     "@N PCA before classification @V combine PCA and a classifier in C"),
+    (["How does calculus help machine learning?", "Where do derivatives appear in machine learning?", "What do gradient, Jacobian and Hessian do in learning?"],
+     "Learning means making a loss small, and derivatives show the way. The gradient holds the slope for every weight, and descent goes against it. The Jacobian holds the slopes of several outputs at once, and the chain rule multiplies such pieces in backpropagation. The Hessian holds second derivatives and tells how far a step should go, as in Newton's method.",
+     "@N calculus in machine learning // the Hessian in machine learning @D the gradient ~ the Hessian // a Jacobian ~ a Hessian @V use Newton's method in machine learning"),
+    (["How does linear algebra help neural networks?", "Why are neural networks computed with matrices?", "What does a layer do in terms of linear algebra?"],
+     "A layer multiplies its input vector by a matrix of weights and adds a bias vector, and an activation then bends the result. A whole batch of inputs is one matrix product. That is why fast matrix code makes networks fast. Ideas such as rank and eigenvectors also help to compress layers and to understand why training is stable or not.",
+     "@N linear algebra in neural networks @V compute a neural network layer with matrices"),
+    (["How do statistics and embedded devices work together?", "How can a device learn what is normal?", "How does a router notice unusual traffic?"],
+     "A small device can keep a running mean and variance in three numbers and update them with every measurement. A new value far from the mean, for example more than three deviations, is unusual and triggers a reaction. Outliers should not be learned, otherwise they raise the limit. This works for traffic, temperature, current and vibration alike.",
+     "@N anomaly detection on a device @V detect unusual sensor values in C"),
+    (["How do retrieval and tools work together in an agent?", "Why give an agent both a search and a calculator?", "How does an agent avoid wrong numbers?"],
+     "The search supplies facts, and the calculator does exact arithmetic with them. The agent loop connects both: it checks what is still unknown and calls the fitting tool. The model itself neither guesses the fact nor does the sum. If the search finds nothing, the agent should say so, because a precise calculation with an invented number is worthless.",
+     "@N an agent with search and calculator @V combine search and calculation in an agent"),
+    (["How can a neural network run on a microcontroller?", "What changes when a network moves to a small chip?", "How do deep learning and embedded systems meet?"],
+     "Train the network on a large computer and store its weights as 8-bit integers. The chip then only runs the forward pass with integer multiplications and 32-bit sums. Memory is the main limit, so the network must be small, and the input may have to be reduced first. Measure the accuracy again after the conversion, because rounding changes the results a little.",
+     "@N a neural network on a microcontroller // embedded machine learning @V run a neural network on a small chip in C"),
+    (["How are filters, the z-transform and devices connected?", "Why does a cooling device filter its sensor?", "What does a pole have to do with a sensor filter?"],
+     "A sensor filter such as y = y + a * (x - y) removes quick noise before a device decides. The z-transform shows how it behaves: it has one pole at 1 - a, and it is stable as long as this pole lies inside the unit circle. A pole near 1 means strong smoothing and a long delay. Hysteresis after the filter then prevents switching back and forth.",
+     "@N a sensor filter in a device @V filter a sensor value before switching in C"),
+    (["How do sensors, estimates and control work together?", "Why put a Kalman filter before a controller?", "What are the three steps of a control loop?"],
+     "A control loop measures, estimates and acts. The estimate matters because sensors are noisy: a Kalman filter predicts from the known motion and corrects with the measurement, so the controller gets a smooth value without a long delay. The controller then computes the drive or the brake. Filtering the output instead would only make the reaction later.",
+     "@N a control loop @V combine a Kalman filter with a controller in C"),
+    (["How do I explain a program that mixes several topics?", "What belongs in the explanation of a hybrid program?", "How long should I explain each part of a program?"],
+     "Say first what the whole program achieves. Then name each part, its input and its output, and say why the next part needs exactly that. Follow one real value from the start to the end. At last, mention the weak point of the connection, for example what happens if the first part finds nothing.",
+     "@N the explanation of a hybrid program @V explain a program with several parts"),
+]
+
+
+def make_hybrid(seed, tests, taken):
+    """Programs that join several of the newer areas: (documents, test items, checks to run)."""
+    return make_area(seed, 531, "hybrid", MIXED_KINDS, MIXED_QA, 4200, 110, 24, tests, taken)
 
 
 # ---- more than one way to write the same thing
@@ -33076,6 +43892,13 @@ def make_v3(seed):
     docs += date_docs
     tests += date_tests
     checks += date_checks
+    for make in (make_stats, make_numeric, make_linear, make_transforms, make_images,
+                 make_vision, make_nlp, make_deep, make_generative, make_agents,
+                 make_fuzzy, make_devices, make_robotics, make_hybrid):      # the newer areas
+        area_docs, area_tests, area_checks = make(seed, tests, taken)
+        docs += area_docs
+        tests += area_tests
+        checks += area_checks
     step_docs, step_checks = make_step_practice(seed, tests)      # one or two steps, with their calculations
     docs += step_docs
     checks += step_checks
@@ -33241,7 +44064,7 @@ if __name__ == "__main__":
             f.writelines(json.dumps(t) + "\n" for t in tests)
         print(f"wrote {len(tests)} held-out test items to {held}")
     text = "\n".join(docs)
-    # The sub-word vocabulary is learned from this file, so it keeps to printable ASCII plus newlines.
+    # The word-piece vocabulary is learned from this file, so it keeps to printable ASCII plus newlines.
     odd = sorted(ch for ch in set(text) if ch != "\n" and not " " <= ch <= "~")
     if odd:
         raise SystemExit(f"characters outside printable ASCII: {odd}")

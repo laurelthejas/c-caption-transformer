@@ -20,12 +20,12 @@ How to run each version is in the [README](README.md), and how everything works 
 | 🔢 Numbers per position | 384 | 448 | 768 |
 | 🔤 Reads text as | characters | characters | sub-words (8,192 pieces of C and English) |
 | 📏 Sees at once | 1,024 characters | 2,048 characters | 2,048 sub-words, about 2.8 times more text than version 2 |
-| 📚 Training data | 10,000 programs, 876 Q&A | about 141,000 programs, 166 MB | about 540,000 programs, 870 MB |
-| 🧩 Kinds of tasks | 36 | 62 | more than 270 |
-| 🔁 Training steps | 8,000 | 24,000, in two stages | 43,000, in six stages; the last two are averaged |
-| ⏱️ Training time | about 28 minutes | about 2.5 hours | about 23 hours |
+| 📚 Training data | 10,000 programs, 876 Q&A | about 141,000 programs, 166 MB | about 577,000 programs, 944 MB |
+| 🧩 Kinds of tasks | 36 | 62 | more than 470 |
+| 🔁 Training steps | 8,000 | 24,000, in two stages | 52,000, in seven stages |
+| ⏱️ Training time | about 28 minutes | about 2.5 hours | about 28 hours |
 | 💻 Trained on | Google Colab, one T4 GPU | Google Colab, one T4 GPU | Kaggle, two T4 GPUs |
-| 🧪 Tested with | a few chosen captions | 104 requests, half of them kept out of training, checked by running the programs | 797 requests, many of them kept out of training, checked by running the programs |
+| 🧪 Tested with | a few chosen captions | 104 requests, half of them kept out of training, checked by running the programs | 951 requests, many of them kept out of training, checked by running the programs |
 
 ⭐ Recommended: version 3, for both the [model](https://huggingface.co/laurelthejas/c-caption-transformer/tree/main/v3) and the
 [dataset](https://huggingface.co/datasets/laurelthejas/c-caption-dataset) (`c_caption_dataset_v3.txt`). It covers the widest
@@ -65,7 +65,7 @@ Everything in version 1, plus about 131,000 programs from 26 new kinds of tasks:
 
 ### Version 3
 
-Everything in versions 1 and 2, plus more than 200 new kinds of tasks, and 580 question topics in all:
+Everything in versions 1 and 2, plus more than 400 new kinds of tasks, and 764 question topics in all:
 
 | Area | Added in version 3 |
 |---|---|
@@ -83,6 +83,17 @@ Everything in versions 1 and 2, plus more than 200 new kinds of tasks, and 580 q
 | Graphics and games | character-grid drawing, windows, 3D shapes, small games, terminal colors and keys |
 | Hardware, simulated | device registers, small embedded tasks, an elevator controller |
 | AI and signals | neural network math, decision trees, learning from rewards, rule-based reasoning, filters |
+| Statistics and probability | averages and spread, confidence intervals, distributions, Bayes' rule, simulations, correlation |
+| Numerical methods | Newton-Raphson, divided differences, interpolation, Simpson's rules, Jacobians and Hessians, gradient descent, Lagrange points, solving equations |
+| Linear algebra and calculus | determinants, inverses, eigenvalues, projections, PCA, derivatives, integrals, Lagrange multipliers |
+| Transforms | Fourier (DFT, FFT, 2D, short-time), cosine, Haar, Walsh, Laplace, z-transform, filters and their poles |
+| Images and vision | filters, edges, thresholds, regions, morphology, corners, lines, boxes and the motion of shapes, with simulated cameras |
+| Language processing | tokens, n-grams, TF-IDF, similarity, stemming, translation scores, small classifiers |
+| Deep learning | layers, activations, losses, backpropagation, convolution, attention, optimizers such as Adam, weight decay and early stopping |
+| Generative and agentic AI | sampling, beam search, small language models, denoising, retrieval; agents with tools, plans, memory, checks and limits |
+| Reinforcement learning and fuzzy logic | returns, Q-learning, SARSA, policy gradient, TD learning; fuzzy sets, rules and fuzzy control of devices |
+| Embedded devices and robotics | simulated washing machines, refrigerators, routers, phones and laptops; robot arms, odometry, PID, Kalman filters, path planning |
+| Hybrid programs | programs that join these areas, such as PCA with a classifier, a Fourier transform with fuzzy control, or a camera with steering |
 | Game theory | best strategies, auctions, fair shares, take-away games, game search |
 | Skills in combination | programs that bring several topics together, such as sorting, graphs and graphics in one program, with the calculations of many steps written out |
 | Program repair | 6,000 worked examples that go from a compiler message to a corrected, working program |
@@ -154,7 +165,7 @@ The wider range of version 3 comes from three things together: sub-words, more t
 | Plan | numbered steps for familiar tasks | numbered steps, also for combinations it never saw | numbered steps in several layouts, also for new combinations of topics |
 | Code | correct for familiar tasks; a new task gets the closest familiar program | correct for most requests kept out of training (see the results below) | correct for most requests kept out of training, on a much wider range of topics |
 | Explanation | correct for programs in its own style | names the right functions and values for all 104 test programs | follows the values step by step; strongest when the app runs the program first |
-| Answers | 73 C topics; always gives an answer | all 30 known questions answered; declines some unknown ones | 580 topics; declines most unknown ones, and the app adds a note to unfamiliar questions |
+| Answers | 73 C topics; always gives an answer | all 30 known questions answered; declines some unknown ones | 764 topics; declines most unknown ones, and the app adds a note to unfamiliar questions |
 
 ## 📊 Measured results
 
@@ -168,42 +179,45 @@ Version 3 has its own test, broader and stricter than version 2's.
 
 | | | Version 2's test | Version 3's test |
 |---|---|---|---|
-| ✍️ | Requests for a program | 104 | 797 |
-| ⚙️ | Programs written, built and run | 520 | almost 4,000 |
+| ✍️ | Requests for a program | 104 | 951 |
+| ⚙️ | Programs written, built and run | 520 | almost 4,800 |
 | 🧩 | Combined topics | none | 110, most of them kept out of training |
-| 💬 | Questions about C | 30 | 429, all in new wordings |
+| 💬 | Questions | 30 | 613, all in new wordings |
 | 📖 | Explanations | 104, checked for the right names and values | 596, checked for the program's real output |
 | 🛠️ | Programs to fix | none | 100 |
 | 🤷 | Topics outside the data | 24 | 80 |
 
 **Results**
 
-Each program score is the share of requests whose first program was right. It covers the 626 requests with one right
-output. The other 163 leave the values open, such as "write a stack": for 158 of them, the first program built and ran.
+Each program score is the share of requests whose first program printed exactly the right output. Every one of the 951
+test requests counts, including those that leave the values open, such as "write a stack".
 
 | | What is tested | Version 3 |
 |---|---|---|
-| 🏠 | Familiar requests | 93% (225 of 242) |
-| 🔒 | Requests kept out of training, all topics | 72% (278 of 384) |
-| 📚 | – the first topics of version 3 | 88% (149 of 169) |
-| 🧩 | – new combinations of topics | 78% (60 of 77) |
-| 🌱 | – the newest topics | 50% (69 of 138) |
-| 🗳️ | When it answers: familiar requests | 99% right (226 of 229) |
-| 🗳️ | When it answers: requests kept out of training | 88% right (279 of 317) |
-| 📖 | Explanations of combined programs, after running the program | 74% state every result right (178 of 241) |
-| 📖 | Explanations from the code alone | 39% state every result right (230 of 596) |
-| 💬 | Questions in new wordings | 35% on the right topic (149 of 429) |
-| 🛠️ | Build errors fixed | 66 of 100 |
-| 🤷 | Topics outside the data, declined by the model | 67 of 80 |
+| 🏠 | Familiar requests | 80% (253 of 315) |
+| 🔒 | Requests kept out of training, earlier topics | 70% (338 of 482) |
+| 📚 | – the first topics of version 3 | 82% (163 of 200) |
+| 🧩 | – new combinations of topics | 76% (61 of 80) |
+| 🌱 | – the later topics | 56% (114 of 202) |
+| 🔬 | Requests kept out of training, the 14 newest areas | 81% (124 of 154) |
+| 🗳️ | When it answers: familiar requests | 88% right (255 of 291) |
+| 🗳️ | When it answers: requests kept out of training, earlier topics | 84% right (335 of 399) |
+| 🗳️ | When it answers: the 14 newest areas | 87% right (124 of 142) |
+| 📖 | Explanations of combined programs, after running the program | 73% state every result right (175 of 241) |
+| 📖 | Explanations from the code alone | 43% state every result right (258 of 596) |
+| 💬 | Questions kept out of training | 90% answered (549 of 613) |
+| 💬 | Questions in new wordings, earlier topics | 27% on the right topic (106 of 389) |
+| 🛠️ | Build errors fixed | 67 of 100 |
+| 🤷 | Topics outside the data, declined by the model | 65 of 80 |
 
-- 🔒 The wording of every kept-out request was compared with the training data. Eight requests with the same wording were left
-  out of these scores.
+- 🔒 The wording of every kept-out request was compared with the training data. Eight have the same wording as a training
+  request, and they are counted here like the rest.
 - 🗳️ The model writes 5 programs for each request and answers when at least 3 of them print the same output.
 - 📖 Explaining works best with "Also build and run this code" in the app: the model then gets the real values of each step.
   This is also the way to explain programs that read typed input, because their code alone does not contain the values.
 - 💬 Questions work best in the wording of the data, where all 30 tested questions were answered right. For other wordings,
-  the app shows a note when a question looks unfamiliar. In the test, the note appeared for 90% of the answers on a
-  different topic.
+  the app shows a note when a question looks unfamiliar. In the test, the note appeared for 95% of the answers on a
+  different topic (237 of 250).
 
 ### ⚖️ Versions 2 and 3 on the same test
 
@@ -212,7 +226,7 @@ Both models get the 104 requests from version 2's test: 52 familiar and 52 kept 
 | | What is tested | Version 2 | Version 3 |
 |---|---|---|---|
 | 🏠 | Familiar requests | 79% | 98% |
-| 🔒 | Requests kept out of training | 87% | 100% |
+| 🔒 | Requests kept out of training | 87% | 98% |
 | 🤷 | Topics outside the data, declined | 6 of 12 | 11 of 12 |
 | 💬 | Known C questions, wrongly declined | 0 of 30 | 0 of 30 |
 
@@ -270,8 +284,8 @@ Version 3 can plan and write one program that combines several topics. Each step
 
 💡 Each correct answer shows the model bringing together skills it learned separately, to write a program that is new to it.
 
-📊 **Results:** for 60 of 77 new combinations (78%), the first program printed exactly the right output. When the model
-answered, it was right 90% of the time (62 of 69).
+📊 **Results:** for 61 of 80 new combinations (76%), the first program printed exactly the right output. When the model
+answered, it was right 91% of the time (61 of 67).
 
 ## 🤷 Topics it was not trained on
 
@@ -290,7 +304,7 @@ checks work together:
 |---|---|---|
 | Version 1 | always gave an answer | no note yet |
 | Version 2 | 6 of 12 requests, 6 of 12 questions | all 24 |
-| Version 3 | 43 of 48 requests, 24 of 32 questions | all 60 requests, 39 of 44 questions |
+| Version 3 | 42 of 48 requests, 23 of 32 questions | all 60 requests, 35 of 44 questions |
 
 ## 🖼️ Version 3 in the app
 
@@ -308,6 +322,11 @@ The app ran three programs with the typed input, and all three printed the same 
 
 ![Writing a program that applies a table of functions, sums rows kept in heap memory and computes a CRC-8 checksum, with typed input](images/app_hybrid.png)
 
+A hybrid request from two of the newest areas: compress eight pixels with a cosine transform, then rebuild them. Only 2
+of the 8 coefficients are stored, and the largest error is 3. All three programs printed the same correct output:
+
+![Writing a program that compresses eight pixels with a cosine transform and rebuilds them; three of three programs printed the same output](images/app_compress.png)
+
 An explanation that follows the real values of each step, next to the program's actual output:
 
 ![Explaining a program that applies ReLU and then a 1 2 1 convolution, next to its actual output](images/app_explain.png)
@@ -320,7 +339,7 @@ More screenshots are in [DETAILS.md](DETAILS.md#-11-the-app-apppy).
 
 - ✅ Verified by running (versions 2 and 3): the correct output of every program is worked out when the data is made, and
   large samples are compiled and run to confirm it. For version 2, all 3,000 sampled programs matched. For version 3,
-  every different program, about 465,000 in all, was built and run, nearly all of them with checks for memory errors, leaks
+  every different program, about 506,000 in all, was built and run, nearly all of them with checks for memory errors, leaks
   and undefined behavior.
 - 🎨 Many styles (version 3): plans come in several layouts and code in several styles, so the model learns the task
   itself and not just one way of writing it.
@@ -370,7 +389,7 @@ Version 3's checked data and trained weights are a strong base to build on:
 ## 📌 Good to know
 
 - 🧩 Version 3 is strongest on the topics it was trained on, and it also writes programs that go beyond its training
-  examples: when it answered a request kept out of training, it was right 88% of the time. As with any generated code, a quick review is
+  examples: when it answered a request kept out of training, it was right 85% of the time. As with any generated code, a quick review is
   good practice.
 - 🗳️ Adding values to a request, such as "sort 5 2 9", gives the strongest check, because the app can then compare what
   the programs print. For an open request, such as "write a stack", there are many correct answers, so the app checks

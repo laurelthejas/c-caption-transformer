@@ -4,26 +4,41 @@ A transformer, built and trained from scratch, that writes C programs from Engli
 explains code and answers questions about C. It runs on a laptop, with no internet connection needed after the download.
 
 
-Ask for a program in plain English, and the model writes a plan, the code and an explanation:
+Ask for a program in plain English, and the model writes a plan, the code and an explanation. The first line
+below is the request; the model writes everything after it:
 
 ```c
-/* Caption: Reverse a string in place. */   <- the request
-#include <stdio.h>                          <- the model writes the rest
-#include <string.h>
+/* Caption: Convert the times 12:00, 17:05 and 12:23 to 12-hour time with AM and PM. */
+#include <stdio.h>
 
 /* Plan:
-   1. Write reverse_string() for buffer.
-   2. Set i to the first index and j to the last.
-   3. Swap the two characters and move i and j inwards until they meet.
-   4. Reverse lemon and print it. */
-...
-/* Explanation: reverse_string() swaps characters from both ends of buffer, moving inwards
-   until the two indexes meet. main() reverses the word lemon in place and prints it. */
+   1. Store the hours and minutes.
+   2. Use AM before 12 and PM from 12 on.
+   3. Show the remainder by 12, with 12 in place of 0.
+   4. Print the result. */
+
+int main(void) {
+    const int times[][2] = {{12, 0}, {17, 5}, {12, 23}};
+    int n = sizeof times / sizeof times[0];
+    for (int i = 0; i < n; i++) {
+        int hour = times[i][0], minute = times[i][1];
+        const char *half = hour < 12 ? "AM" : "PM";
+        int shown = hour % 12 == 0 ? 12 : hour % 12;    /* 0 and 12 are both shown as 12 */
+        printf("%02d:%02d = %d:%02d %s\n", hour, minute, shown, minute, half);
+    }
+    return 0;
+}
+
+/* Explanation: Hours from 12 on belong to PM. The remainder by 12 gives the hour on a
+   clock face, and a remainder of 0 is written as 12. For example, 12:00 becomes 12:00 PM. */
 ```
+
+This request was never seen in training. The program compiles with gcc and prints exactly the expected output:
+`12:00 = 12:00 PM`, `17:05 = 5:05 PM` and `12:23 = 12:23 PM`.
 
 The app then checks the programs before it shows one:
 
-![How the app answers: the model writes several programs, gcc builds and runs them, and the app shows one when most of them agree. If they disagree, or the topic is outside the training data, it says so.](images/flow_answer.png)
+![How the app answers: the model writes several programs, gcc builds and runs them, and the app shows one when most of them agree. If they disagree, no program is shown as the answer, and a topic outside the training data is declined.](images/flow_answer.svg)
 
 There are three versions, each trained on more data with a larger model. Version 3 is the newest and the one to use.
 
@@ -39,16 +54,18 @@ There are three versions, each trained on more data with a larger model. Version
 
 ## ✨ Highlights of version 3
 
-- 🧰 Writes programs on more than 270 kinds of tasks, from arrays, data structures and algorithms to operating systems,
-  networking, compilers, databases, graphics, dates, game theory and basic machine learning.
-- 🎯 When it answered a request kept out of training, the program printed exactly the right output 88% of the time. On
-  version 2's test, all 52 kept-out requests were right on the first try.
+- ✍️ Writes programs on more than 470 kinds of tasks, from arrays, data structures and algorithms to operating systems,
+  networking, compilers, databases, graphics, dates and game theory.
+- 🔬 Also covers statistics, numerical methods, linear algebra, transforms, image processing, computer vision, language
+  processing, deep learning, generative and agentic AI, reinforcement learning, fuzzy logic, embedded devices and robotics,
+  with programs that combine them.
+- 🎯 On requests from these areas kept out of training, 81% of the first programs printed exactly the right output.
 - 🧩 Combines steps from different topics in one program, such as "keep the even values, square each one, then print the sum".
 - 👣 Learned from explanations that follow the values step by step, such as `3+5=8, 8+2=10`.
 - 🔧 Learned to turn a compiler message into a corrected program.
-- 💬 Answers questions on 580 topics, and says so when a topic is outside its training.
+- 💬 Answers questions on 764 topics, and says so when a topic is outside its training.
 - 🗳️ Writes several programs for each request, runs them, and shows one only if most of them agree.
-- 💻 99.2M parameters, trained on two free T4 GPUs in about 23 hours, and small enough for a laptop CPU.
+- 💻 99.2M parameters, trained on two free T4 GPUs in about 28 hours. Using it needs no GPU: it runs on a laptop CPU.
 
 Every different program in its dataset was built, and nearly all were also run with gcc's memory checks, to confirm that they
 print exactly what they should. [DETAILS.md](DETAILS.md#-2-the-dataset-generator) describes these checks.
@@ -118,8 +135,9 @@ The app has three modes:
 The sidebar sets the temperature, the seed and how many programs to compare. Answers can also be rated; ratings
 are saved only on the local computer, in `feedback/ratings.jsonl`.
 
-🛡️ To check its work, the app runs each program in a temporary folder that is deleted afterwards, with limits on time,
-memory and output. Programs run on the local computer, so pasted code should come from a trusted source.
+🛡️ The app checks its own work: it compiles and runs each program in a temporary folder that is deleted afterwards. A
+built-in guard ends any run that goes past 5 seconds, 2 GB of memory or 64 KB of output, so the app keeps running
+smoothly even if a program gets stuck in an endless loop. Pasted code runs only when its run option is ticked.
 
 ## ⌨️ Use the model from Python
 
@@ -147,7 +165,7 @@ Each notebook builds its data, trains the model, and then generates and tests pr
 
 | | Notebook | Where | Training time |
 |---|---|---|---|
-| Version 3 | `v3/c_caption_transformer_v3.ipynb` | Kaggle, two T4 GPUs | about 8 hours for one full run; 23 hours of training in all for the released weights |
+| Version 3 | `v3/c_caption_transformer_v3.ipynb` | Kaggle, two T4 GPUs | about 8 hours for one full run; 28 hours of training in all for the released weights |
 | Version 2 | `v2/c_caption_transformer_v2.ipynb` | Google Colab, one T4 GPU | about 2.5 hours |
 | Version 1 | `c_caption_transformer.ipynb` | Google Colab, one T4 GPU | about 28 minutes |
 
@@ -189,7 +207,7 @@ The generators need only Python, and make exactly the same file every time:
 
 | Command | What it writes |
 |---|---|
-| `python v3/make_c_dataset.py` | `c_caption_dataset_v3.txt` (870 MB) and the test file `c_caption_heldout_v3.jsonl`, in about 12 minutes |
+| `python v3/make_c_dataset.py` | `c_caption_dataset_v3.txt` (944 MB) and the test file `c_caption_heldout_v3.jsonl` |
 | `python v2/make_c_dataset.py` | `c_caption_dataset_v2.txt` (166 MB) and the test file `c_caption_heldout_v2.jsonl` |
 | `python make_c_dataset.py` | `c_caption_dataset.txt` (9 MB, already in this repository) |
 
@@ -211,15 +229,17 @@ The datasets and test files can also be downloaded from
 
 ## 📊 Results
 
-Each program is compiled and run, and counts as right only if it prints exactly the right output.
+Each program is compiled and run, and counts as right only if it prints exactly the right output. Every one of the 951
+test requests counts, including those that leave the values open.
 
 | Version 3 test | Result |
 |---|---|
-| Requests like the training data | 93% right on the first try (225 of 242) |
-| Requests kept out of training, including the newest topics | 72% right on the first try (278 of 384), and 88% when it answers |
-| New combinations of steps from different topics | 78% right on the first try (60 of 77), and 90% when it answers |
-| Questions about C | 30 of 30 in the wordings of the data; 35% on the right topic in new wordings |
-| Topics it was never trained on | 67 of 80 declined by the model itself |
+| Requests like the training data | 80% right on the first try (253 of 315), and 88% when it answers |
+| Requests kept out of training, earlier topics | 70% right on the first try (338 of 482), and 84% when it answers |
+| Of these, new combinations of steps from different topics | 76% right on the first try (61 of 80) |
+| Requests kept out of training, the 14 newest areas | 81% right on the first try (124 of 154), and 87% when it answers |
+| Questions kept out of training | 90% answered (549 of 613) |
+| Topics it was never trained on | 65 of 80 declined by the model itself |
 
 [VERSIONS.md](VERSIONS.md) has the full results of all three versions, side by side.
 
