@@ -6,6 +6,7 @@ characters already read, so each new character costs one step instead of re-read
 Versions 1 and 2 read one character per step. Version 3 reads sub-words (a learned vocabulary stored with the
 checkpoint); the code below handles both, so "character" in the comments means "token" for version 3.
 """
+import difflib
 import json
 import re
 import os
@@ -312,9 +313,48 @@ class CCaptionModel:
             return text
         return self.generate(code + "\n/* Explanation:", max_new_chars=700, top_k=top_k or 1, **settings)[len(code) + 1:]
 
+    def fix_code(self, code, **settings):
+        # C code that does not build -> what is wrong, then "/* Fixed program: */" and the corrected code. The code is
+        # shown with line numbers, as in the training data.
+        code = number_lines(code.replace("\r", "").split(END)[0])
+        return self.generate(code + "\n/* Error:", max_new_chars=3000, **settings)[len(code) + 1:]
+
     def ask(self, question, **settings):
         # question -> short answer
         return self.generate(f"/* Question: {question} */\n/* Answer:", max_new_chars=700, **settings)
+
+
+def number_lines(code):
+    """The code with its line number in front of each line, as a code editor shows it."""
+    return "\n".join(f"{i:>2} |" + (" " + line if line else "") for i, line in enumerate(code.rstrip().split("\n"), 1))
+
+
+def changed_lines(code, fixed):
+    """Where the fixed program differs from the code, as (what, first, last) with the line numbers of the code:
+    ("changed", 16, 16), ("removed", 7, 7), or ("added", 2, 2) for new lines after line 2 (0: at the top).
+    Spaces at the ends of lines and blank lines do not count, so only real edits are found."""
+    def lines(text):
+        return [(i, line.strip()) for i, line in enumerate(text.replace("\r", "").split("\n"), 1) if line.strip()]
+    a, b = lines(code), lines(fixed)
+    found = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, [t for _, t in a], [t for _, t in b], autojunk=False).get_opcodes():
+        if op == "replace":
+            found.append(("changed", a[i1][0], a[i2 - 1][0]))
+        elif op == "delete":
+            found.append(("removed", a[i1][0], a[i2 - 1][0]))
+        elif op == "insert":
+            at = a[i1 - 1][0] if i1 else 0
+            found.append(("added", at, at))
+    return found
+
+
+def without_line_numbers(text):
+    """The model's explanation without the line numbers it names, which are not always the right ones.
+    The app finds the changed lines itself, with changed_lines()."""
+    text = re.sub(r",? (?:on|from) lines? \d+(?: and \d+)?", "", text)
+    text = re.sub(r"\band line \d+", "and a later line", text)
+    text = re.sub(r"\bLines? \d+(?: and \d+)?", "That line", text)
+    return re.sub(r"\blines? \d+(?: and \d+)?", "that line", text)
 
 
 def printed_steps(printed):
@@ -504,12 +544,19 @@ def run_program(code, compiler, stdin="", timeout=5):
         threading.Thread(target=feed, daemon=True).start()
         reader = threading.Thread(target=read, daemon=True)
         reader.start()
-        reader.join(timeout)
+        # Wait for the output to end, or for the program itself to end: a process it started may keep the output open.
+        import time
+        deadline = time.monotonic() + timeout
+        while reader.is_alive() and time.monotonic() < deadline:
+            reader.join(0.05)
+            if proc.poll() is not None:
+                reader.join(0.2)
+                break
         try:
             proc.wait(timeout=0.5 if not reader.is_alive() else 0.01)
         except subprocess.TimeoutExpired:
             pass
-        finished = not reader.is_alive() and proc.poll() is not None
+        finished = proc.poll() is not None
         _stop_tree(proc)                         # also ends anything the program left running
         if job:
             _close_job(job)
@@ -539,19 +586,25 @@ def output_matches(explanation, printed):
 
 def files_match(folder):
     # Compares the files in folder with the SHA-256 sums in its SHA256SUMS.txt, if there is one.
-    # Returns True, False, or None when there is nothing to compare.
+    # Returns True, False, or None when there is nothing to compare. A listed file that is missing, or a model file
+    # (weights, config.json, tokenizer.json) that the list leaves out, counts as not matching.
     import hashlib
     sums = Path(folder) / "SHA256SUMS.txt"
     if not sums.exists():
         return None
+    listed = {}
     for line in sums.read_text(encoding="utf-8").splitlines():
         parts = line.split()
-        if len(parts) != 2:
-            continue
-        digest, name = parts[0], Path(parts[1].lstrip("*")).name
+        if len(parts) == 2:
+            listed[Path(parts[1].lstrip("*")).name] = parts[0]
+    model_files = [f.name for f in Path(folder).iterdir()
+                   if f.suffix == ".safetensors" or f.name in ("config.json", "tokenizer.json")]
+    if not listed or any(name not in listed for name in model_files):
+        return False
+    for name, digest in listed.items():
         f = Path(folder) / name
         if not f.exists():
-            continue
+            return False
         h = hashlib.sha256()
         with open(f, "rb") as fh:
             for block in iter(lambda: fh.read(1 << 20), b""):
@@ -573,7 +626,9 @@ def as_completion(label, text):
     # A typed answer in the training format: what the model would have written after "/* Answer:" or
     # "/* Explanation:", wrapped at about 90 characters like the dataset, and ending with the END marker.
     import textwrap
-    block = "/* " + "\n   ".join(textwrap.wrap(f"{label}: {' '.join(text.split())}", 88)) + " */"
+    # A typed "*/" would end the comment early and a typed END marker the document, so neither is kept as it is.
+    text = " ".join(text.replace(END, " ").replace("*/", "* /").split())
+    block = "/* " + "\n   ".join(textwrap.wrap(f"{label}: {text}", 88)) + " */"
     return block[len(f"/* {label}:"):] + "\n" + END
 
 

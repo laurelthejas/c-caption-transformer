@@ -5,7 +5,7 @@ explains code and answers questions about C. It runs on a laptop, with no intern
 
 
 Ask for a program in plain English, and the model writes a plan, the code and an explanation. The first line
-below is the request; the model writes everything after it:
+below is the request, and the model writes everything after it:
 
 ```c
 /* Caption: Convert the times 12:00, 17:05 and 12:23 to 12-hour time with AM and PM. */
@@ -16,7 +16,6 @@ below is the request; the model writes everything after it:
    2. Use AM before 12 and PM from 12 on.
    3. Show the remainder by 12, with 12 in place of 0.
    4. Print the result. */
-
 int main(void) {
     const int times[][2] = {{12, 0}, {17, 5}, {12, 23}};
     int n = sizeof times / sizeof times[0];
@@ -28,12 +27,12 @@ int main(void) {
     }
     return 0;
 }
-
 /* Explanation: Hours from 12 on belong to PM. The remainder by 12 gives the hour on a
    clock face, and a remainder of 0 is written as 12. For example, 12:00 becomes 12:00 PM. */
 ```
 
-This request was never seen in training. The program compiles with gcc and prints exactly the expected output:
+This request was never seen in training, and the model wrote this with seed 4 (a setting in the app's sidebar). The
+program compiles with gcc and prints exactly the expected output:
 `12:00 = 12:00 PM`, `17:05 = 5:05 PM` and `12:23 = 12:23 PM`.
 
 The app then checks the programs before it shows one:
@@ -59,13 +58,13 @@ There are three versions, each trained on more data with a larger model. Version
 - 🔬 Also covers statistics, numerical methods, linear algebra, transforms, image processing, computer vision, language
   processing, deep learning, generative and agentic AI, reinforcement learning, fuzzy logic, embedded devices and robotics,
   with programs that combine them.
-- 🎯 On requests from these areas kept out of training, 81% of the first programs printed exactly the right output.
+- 🎯 On requests from these areas kept out of training, 86% of the first programs printed exactly the right output.
 - 🧩 Combines steps from different topics in one program, such as "keep the even values, square each one, then print the sum".
 - 👣 Learned from explanations that follow the values step by step, such as `3+5=8, 8+2=10`.
-- 🔧 Learned to turn a compiler message into a corrected program.
+- 🔧 Finds and fixes build errors from the code alone, across 15 kinds of mistakes.
 - 💬 Answers questions on 764 topics, and says so when a topic is outside its training.
 - 🗳️ Writes several programs for each request, runs them, and shows one only if most of them agree.
-- 💻 99.2M parameters, trained on two free T4 GPUs in about 28 hours. Using it needs no GPU: it runs on a laptop CPU.
+- 💻 99.2M parameters, trained on two free T4 GPUs in about 32 hours. Using it needs no GPU: it runs on a laptop CPU.
 
 Every different program in its dataset was built, and nearly all were also run with gcc's memory checks, to confirm that they
 print exactly what they should. [DETAILS.md](DETAILS.md#-2-the-dataset-generator) describes these checks.
@@ -124,15 +123,16 @@ streamlit run app.py
 
 Open http://127.0.0.1:8502. Next time, activate `.venv` again and repeat only this step.
 
-The app has three modes:
+The app has four modes:
 
 | Mode | What it does |
 |---|---|
 | Write a program | Writes several programs for the caption, runs them, and shows one when most of them agree. A box passes typed input to programs that read it. |
 | Explain code | Explains pasted C code. An optional box also runs the code, to compare the explanation with what it really prints. |
+| Fix a build error | Fixes pasted C code that does not build, and shows which line changed. It checks that the fixed program builds, and an optional box also runs it. |
 | Ask a question | Answers a question about C. |
 
-The sidebar sets the temperature, the seed and how many programs to compare. Answers can also be rated; ratings
+The sidebar sets the temperature, the seed and how many programs to compare. Answers can also be rated, and ratings
 are saved only on the local computer, in `feedback/ratings.jsonl`.
 
 🛡️ The app checks its own work: it compiles and runs each program in a temporary folder that is deleted afterwards. A
@@ -148,7 +148,7 @@ from c_caption_model import CCaptionModel, find_compiler, run_program
 
 model = CCaptionModel("weights/v3/c_caption_transformer.safetensors", "cpu")     # or "cuda"
 
-program = model.write_program("Reverse a string in place.")
+program = model.write_program("Convert the times 12:00, 17:05 and 12:23 to 12-hour time with AM and PM.", seed=4)
 print(program)
 print(run_program(program, find_compiler()))          # (what it printed, exit code); needs gcc
 
@@ -165,7 +165,7 @@ Each notebook builds its data, trains the model, and then generates and tests pr
 
 | | Notebook | Where | Training time |
 |---|---|---|---|
-| Version 3 | `v3/c_caption_transformer_v3.ipynb` | Kaggle, two T4 GPUs | about 8 hours for one full run; 28 hours of training in all for the released weights |
+| Version 3 | `v3/c_caption_transformer_v3.ipynb` | Kaggle, two T4 GPUs | about 8 hours for one full run, and 32 hours of training in all for the released weights |
 | Version 2 | `v2/c_caption_transformer_v2.ipynb` | Google Colab, one T4 GPU | about 2.5 hours |
 | Version 1 | `c_caption_transformer.ipynb` | Google Colab, one T4 GPU | about 28 minutes |
 
@@ -207,7 +207,7 @@ The generators need only Python, and make exactly the same file every time:
 
 | Command | What it writes |
 |---|---|
-| `python v3/make_c_dataset.py` | `c_caption_dataset_v3.txt` (944 MB) and the test file `c_caption_heldout_v3.jsonl` |
+| `python v3/make_c_dataset.py` | `c_caption_dataset_v3.txt` (977 MB) and the test file `c_caption_heldout_v3.jsonl` |
 | `python v2/make_c_dataset.py` | `c_caption_dataset_v2.txt` (166 MB) and the test file `c_caption_heldout_v2.jsonl` |
 | `python make_c_dataset.py` | `c_caption_dataset.txt` (9 MB, already in this repository) |
 
@@ -234,12 +234,13 @@ test requests counts, including those that leave the values open.
 
 | Version 3 test | Result |
 |---|---|
-| Requests like the training data | 80% right on the first try (253 of 315), and 88% when it answers |
-| Requests kept out of training, earlier topics | 70% right on the first try (338 of 482), and 84% when it answers |
-| Of these, new combinations of steps from different topics | 76% right on the first try (61 of 80) |
-| Requests kept out of training, the 14 newest areas | 81% right on the first try (124 of 154), and 87% when it answers |
-| Questions kept out of training | 90% answered (549 of 613) |
-| Topics it was never trained on | 65 of 80 declined by the model itself |
+| Requests like the training data | 81% right on the first try (254 of 315), and 87% when it answers |
+| Requests kept out of training, earlier topics | 68% right on the first try (328 of 482), and 83% when it answers |
+| Of these, new combinations of steps from different topics | 74% right on the first try (59 of 80) |
+| Requests kept out of training, the 14 newest areas | 86% right on the first try (132 of 154), and 91% when it answers |
+| Build errors of 9 newer kinds of mistakes | 84% fixed (113 of 135) |
+| Questions kept out of training | 91% answered (559 of 613) |
+| Topics it was never trained on | 63 of 80 declined by the model itself |
 
 [VERSIONS.md](VERSIONS.md) has the full results of all three versions, side by side.
 

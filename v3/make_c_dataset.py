@@ -12,7 +12,8 @@ WHAT IT MAKES
     Plans come in a few layouts, and programs in more than one code style. Some programs have no caption and no plan: they show code and then explain it, which is how the app's
     "explain this code" mode asks. The file also has question-and-answer documents about C, and "not trained on
     this topic" answers for requests outside what the data covers. Build-error documents show a program that does not
-    build, say what is wrong after "/* Error:", and give the corrected program after "/* Fixed program: */".
+    build (with a line number in front of each line, as a code editor shows it), say what is wrong after "/* Error:",
+    and give the corrected program after "/* Fixed program: */".
 
     All of it is synthetic: this script generates every document from its own templates.
 
@@ -22769,6 +22770,19 @@ def _in_comment(lines, i):
     return before.count("/*") > before.count("*/")
 
 
+def _quote(line):
+    """One line of code for an explanation: without its indent and comment, in backticks."""
+    code = re.sub(r"\s*(/\*.*?\*/|//.*)\s*$", "", line).strip()
+    return f"`{code}`" if code and "`" not in code and "*/" not in code else "the code"     # "*/" would end the comment
+
+
+def error_block(why):
+    """comment_block() for an error explanation, without breaking a quoted line of code in two."""
+    why = why[:1].upper() + why[1:]                  # "the code on line 9 ..." starts a sentence
+    keep = re.sub(r"`[^`]*`", lambda m: m.group(0).replace(" ", "\0"), why)
+    return comment_block("Error", keep).replace("\0", " ")
+
+
 def _fix_semicolon(lines, src):
     cand = [i for i, l in enumerate(lines) if l.rstrip().endswith(";") and not _in_comment(lines, i)
             and not l.lstrip().startswith(("for", "#", "*", "/")) and "/*" not in l and "//" not in l]
@@ -22778,10 +22792,11 @@ def _fix_semicolon(lines, src):
     n = i + 1
     out = lines[:]
     out[i] = out[i].rstrip()[:-1]
-    why = pick(f"Line {n} is missing the semicolon at its end. Every statement and declaration in C ends with ';', so without it the "
-               f"compiler reads line {n} and the line after it as one broken statement. Adding ';' at the end of line {n} fixes the build.",
-               f"The build fails because line {n} does not end with ';'. The compiler only notices at the next line, so the problem may be "
-               f"reported there, but the fix belongs at the end of line {n}.")
+    q = _quote(out[i])
+    why = pick(f"{q} on line {n} is missing the semicolon at its end. Every statement and declaration in C ends with `;`, so without it the "
+               f"compiler reads line {n} and the line after it as one broken statement. Adding `;` at the end of line {n} fixes the build.",
+               f"{q} on line {n} does not end with `;`. The compiler only notices at the next line, so the problem may be reported there, "
+               f"but the fix belongs at the end of line {n}. Adding the `;` there fixes the build.")
     return out, why
 
 
@@ -22800,10 +22815,11 @@ def _fix_typo_var(lines, src):
         m = re.search(rf"\b{name}\b", _bare(lines[i]))
         out = lines[:]
         out[i] = lines[i][:m.start()] + typo + lines[i][m.end():]
-        why = pick(f"Line {i + 1} uses '{typo}', but no variable has that name. It is a misspelling of '{name}', declared on line {d + 1}, "
-                   f"so writing '{name}' there fixes the build.",
-                   f"'{typo}' on line {i + 1} was never declared, so the compiler does not know what it is. The variable meant is '{name}' "
-                   f"from line {d + 1}; correcting the spelling fixes it.")
+        q = _quote(out[i])
+        why = pick(f"{q} on line {i + 1} uses `{typo}`, but no variable has that name. It is a misspelling of `{name}`, declared on line {d + 1}, "
+                   f"so writing `{name}` there fixes the build.",
+                   f"{q} on line {i + 1} uses `{typo}`, which was never declared, so the compiler does not know what it is. The variable meant "
+                   f"is `{name}` from line {d + 1}, and correcting the spelling fixes the build.")
         return out, why
     return None
 
@@ -22815,10 +22831,13 @@ def _fix_include(lines, src):
         return None
     h, f = R.choice(opts)
     out = [l for l in lines if l != f"#include <{h}>"]
-    why = pick(f"The program calls {f}() but never includes <{h}>, the header that declares it. Since C99 a function has to be declared "
-               f"before it is called, so the build stops. Adding #include <{h}> at the top fixes it.",
-               f"<{h}> is missing from the includes, so {f}() is used without a declaration and the compiler rejects it. Putting "
-               f"#include <{h}> back at the top fixes the build.")
+    calls = [i for i, l in enumerate(out) if re.search(rf"\b{f}\s*\(", _bare(l))]
+    k = next((i for i in calls if not _in_comment(out, i)), calls[0])     # the first call
+    q = _quote(out[k])
+    why = pick(f"{q} on line {k + 1} calls `{f}()`, but the program never includes `<{h}>`, the header that declares it. Since C99 a "
+               f"function has to be declared before it is called, so the build stops. Adding `#include <{h}>` at the top fixes the build.",
+               f"{q} on line {k + 1} uses `{f}()` without a declaration, because `<{h}>` is missing from the includes, and the compiler "
+               f"rejects it. Putting `#include <{h}>` back at the top fixes the build.")
     return out, why
 
 
@@ -22831,11 +22850,12 @@ def _fix_brace(lines, src):
     start = max(i for i in range(end) if lines[i] and not lines[i][0].isspace() and lines[i].rstrip().endswith("{"))
     out = lines[:end] + lines[end + 1:]
     name = re.search(r"(\w+)\s*\(", lines[start])
-    fn = f"{name.group(1)}()" if name else "the last function"
-    why = pick(f"The braces do not match: the '{{' that opens {fn} on line {start + 1} is never closed, so the compiler reaches the end "
-               f"of the file still inside the function. A '}}' after the last line fixes it.",
-               f"{fn} starts on line {start + 1} but its closing '}}' is missing at the end of the file. Every '{{' needs a matching '}}', "
-               f"so adding one after the last line fixes the build.")
+    fn = f"`{name.group(1)}()`" if name else "the last function"
+    q = _quote(lines[start])
+    why = pick(f"{q} on line {start + 1} opens {fn} with `{{`, but that brace is never closed, so the compiler reaches the end of the "
+               f"file still inside the function. A `}}` after the last line fixes the build.",
+               f"{q} on line {start + 1} starts {fn}, but its closing `}}` is missing at the end of the file. Every `{{` needs a matching "
+               f"`}}`, so adding one after the last line fixes the build.")
     return out, why
 
 
@@ -22854,9 +22874,11 @@ def _fix_typo_fn(lines, src):
     m = re.search(rf"\b{f}\b", _bare(lines[i]))
     out = lines[:]
     out[i] = lines[i][:m.start()] + typo + lines[i][m.end():]
-    why = pick(f"Line {i + 1} calls {typo}(), which does not exist: it is a misspelling of {f}(). With no declaration for {typo} the "
-               f"build fails, and writing {f} fixes it.",
-               f"The call on line {i + 1} has two letters swapped: {typo} should be {f}. The compiler has never heard of {typo}, so it stops.")
+    q = _quote(out[i])
+    why = pick(f"{q} on line {i + 1} calls `{typo}()`, which does not exist: it is a misspelling of `{f}()`. With no declaration for "
+               f"`{typo}` the build fails, and writing `{f}` fixes the build.",
+               f"{q} on line {i + 1} has two letters swapped in a call: `{typo}` should be `{f}`. The compiler has never heard of `{typo}`, "
+               f"so it stops. Correcting the name fixes the build.")
     return out, why
 
 
@@ -22869,9 +22891,11 @@ def _fix_paren(lines, src):
     out = lines[:]
     s = out[i].rstrip()
     out[i] = s[:-2] + ";"
-    why = pick(f"Line {i + 1} opens more parentheses than it closes: the call is missing its final ')' before the ';'. Adding it fixes the build.",
-               f"The parentheses on line {i + 1} do not balance. Each '(' needs a ')', and this line ends one short, so the compiler "
-               f"cannot tell where the call ends. Putting ')' before the ';' fixes it.")
+    q = _quote(out[i])
+    why = pick(f"{q} on line {i + 1} opens more parentheses than it closes: the call is missing its final `)` before the `;`. Adding it "
+               f"fixes the build.",
+               f"{q} on line {i + 1} has parentheses that do not balance. Each `(` needs a `)`, and this line ends one short, so the compiler "
+               f"cannot tell where the call ends. Putting `)` before the `;` fixes the build.")
     return out, why
 
 
@@ -22888,6 +22912,190 @@ def break_program(src, kind=None):
         if got:
             return "\n".join(got[0]) + "\n", got[1], k
     return None
+
+
+def number_lines(code):
+    """The code with its line number in front of each line, as a code editor shows it. The model reads the numbers
+    instead of counting lines, so an explanation can name the right line."""
+    return "\n".join(f"{i:>2} |" + (" " + line if line else "") for i, line in enumerate(code.rstrip().split("\n"), 1))
+
+
+# ---- more kinds of build errors (all pure C, each one fails to build and has one fix)
+def _fix_struct_semicolon(lines, src):
+    ends = []
+    for i, l in enumerate(lines):
+        if l == "};":
+            j = i - 1
+            while j >= 0 and lines[j][:1] in (" ", "\t"):
+                j -= 1
+            if j >= 0 and re.match(r"(struct|union|enum) \w+ \{$", lines[j]):
+                ends.append((i, j))
+    if not ends:
+        return None
+    i, j = R.choice(ends)
+    out = lines[:]
+    out[i] = "}"
+    kind, name = lines[j].split()[:2]
+    q = _quote(lines[j])
+    why = pick(f"{q} on line {j + 1} starts a {kind} definition, and line {i + 1} closes it with `}}` but no `;`. A {kind} definition has to "
+               f"end with `}};`, otherwise the compiler reads what follows as part of it. Adding `;` after the `}}` on line {i + 1} fixes the build.",
+               f"{q} on line {j + 1} opens the {kind} {name}, and line {i + 1} closes it without a semicolon. Unlike a function, a {kind} "
+               f"definition ends with `}};`. Putting `;` after the `}}` on line {i + 1} fixes the build.")
+    return out, why
+
+
+def _fix_case_colon(lines, src):
+    cand = [i for i, l in enumerate(lines) if re.match(r"\s+(case [^:;?'\"]+|default):$", l) and not _in_comment(lines, i)]
+    if not cand:
+        return None
+    i = R.choice(cand)
+    out = lines[:]
+    out[i] = lines[i][:-1] + ";"
+    q, label = _quote(out[i]), lines[i].strip()[:-1]
+    why = pick(f"{q} on line {i + 1} ends with `;`, but a label in a switch ends with `:`. The compiler expects `{label}:` there, so "
+               f"writing `:` instead of `;` fixes the build.",
+               f"{q} on line {i + 1} has a semicolon where the colon of the label belongs. A switch label is written `{label}:`, and the "
+               f"`;` stops the build. Changing it to `:` fixes the build.")
+    return out, why
+
+
+def _fix_include_hash(lines, src):
+    cand = [i for i, l in enumerate(lines) if l.startswith("#include <")]
+    if not cand:
+        return None
+    i = R.choice(cand)
+    out = lines[:]
+    out[i] = lines[i][1:]
+    q = _quote(out[i])
+    why = pick(f"{q} on line {i + 1} is missing the `#` at its start. Without it, `include` is not an instruction to the preprocessor "
+               f"but an unknown word, so the build stops. Writing `{lines[i]}` fixes the build.",
+               f"{q} on line {i + 1} is missing its `#`. Only a line that starts with `#` pulls in a header, so this one looks like "
+               f"broken code to the compiler. Putting `#` back in front fixes the build.")
+    return out, why
+
+
+_PARAM = re.compile(r"((?:const )?(?:unsigned )?(?:long long|int|long|double|float|char|size_t)) (\w+)$")
+
+
+def _fix_param_type(lines, src):
+    cand = []
+    for i, l in enumerate(lines):
+        m = re.match(r"[a-z_][\w ]*?[ *](\w+)\(([^()]+)\) \{$", l)
+        if not m or m.group(1) in ("if", "for", "while", "switch", "main") or _in_comment(lines, i):
+            continue
+        params = [p.strip() for p in m.group(2).split(",")]
+        for k in range(1, len(params)):
+            pm = _PARAM.match(params[k])
+            if pm:
+                cand.append((i, k, pm.group(1), pm.group(2), params, m.start(2)))
+    if not cand:
+        return None
+    i, k, typ, name, params, at = R.choice(cand)
+    out = lines[:]
+    out[i] = lines[i][:at] + ", ".join(name if j == k else p for j, p in enumerate(params)) + ") {"
+    q = _quote(out[i])
+    why = pick(f"{q} on line {i + 1} gives no type for the parameter `{name}`. In C every parameter needs its own type, even when it is "
+               f"the same as the one before it, so writing `{typ} {name}` fixes the build.",
+               f"{q} on line {i + 1} leaves `{name}` without a type. The type of one parameter does not carry over to the next, so the "
+               f"compiler stops. Writing `{typ} {name}` fixes the build.")
+    return out, why
+
+
+def _fix_define_semicolon(lines, src):
+    cand = []
+    for i, l in enumerate(lines):
+        m = re.match(r"#define ([A-Z][A-Z0-9_]*) (\d+)$", l)
+        if m:
+            uses = [k for k in range(i + 1, len(lines)) if re.search(rf"\[[^\]]*\b{m.group(1)}\b[^\]]*\]", _bare(lines[k]))]
+            if uses:
+                cand.append((i, m.group(1), m.group(2), uses[0]))
+    if not cand:
+        return None
+    i, name, val, k = R.choice(cand)
+    out = lines[:]
+    out[i] = lines[i] + ";"
+    q, u = _quote(out[i]), _quote(lines[k])
+    why = pick(f"{q} on line {i + 1} ends with `;`. A `#define` is pasted into the code exactly as written, so `{name}` becomes `{val};` "
+               f"wherever it is used, and that breaks {u} on line {k + 1}. Removing the `;` from line {i + 1} fixes the build.",
+               f"{q} on line {i + 1} has a `;` at the end, and it becomes part of `{name}`. In {u} on line {k + 1} it turns into `{val};` "
+               f"inside the brackets, which the compiler cannot read. A `#define` needs no semicolon, so removing it fixes the build.")
+    return out, why
+
+
+def _fix_dot_arrow(lines, src):
+    cand = [(i, m) for i, l in enumerate(lines) if not _in_comment(lines, i) for m in re.finditer(r"\b([a-z_]\w*)->([a-z_]\w*)", _bare(l))]
+    if not cand:
+        return None
+    i, m = R.choice(cand)
+    p, f = m.group(1), m.group(2)
+    out = lines[:]
+    out[i] = lines[i][:m.start()] + f"{p}.{f}" + lines[i][m.end():]
+    q = _quote(out[i])
+    why = pick(f"{q} on line {i + 1} uses `.` on `{p}`, but `{p}` is a pointer to a struct, not a struct. A member is reached through "
+               f"a pointer with `->`, so writing `{p}->{f}` fixes the build.",
+               f"{q} on line {i + 1} writes `{p}.{f}`, which treats the pointer `{p}` as if it were the struct itself. Through a pointer the member "
+               f"is written `{p}->{f}`, and that change fixes the build.")
+    return out, why
+
+
+def _fix_struct_keyword(lines, src):
+    tags = {t for t in re.findall(r"^struct (\w+) \{$", src, re.M) if not re.search(rf"\btypedef\b[^;]*\b{t}\b", src)}
+    cand = [(i, m) for i, l in enumerate(lines) if not _in_comment(lines, i) and not re.match(r"struct \w+ \{$", l)
+            for m in re.finditer(r"\bstruct (\w+)\b", _bare(l)) if m.group(1) in tags]
+    if not cand:
+        return None
+    i, m = R.choice(cand)
+    tag = m.group(1)
+    d = next(k for k, l in enumerate(lines) if l == f"struct {tag} {{")
+    out = lines[:]
+    out[i] = lines[i][:m.start()] + tag + lines[i][m.end():]
+    q = _quote(out[i])
+    why = pick(f"{q} on line {i + 1} uses `{tag}` as a type name, but `{tag}` is only the tag of `struct {tag}` from line {d + 1}. In C "
+               f"the word `struct` has to come with it unless a `typedef` names the type, so writing `struct {tag}` fixes the build.",
+               f"{q} on line {i + 1} is missing the word `struct` before `{tag}`. The type defined on line {d + 1} is `struct {tag}`, "
+               f"and C does not know `{tag}` on its own. Adding `struct` back fixes the build.")
+    return out, why
+
+
+def _fix_ternary(lines, src):
+    cand = []
+    for i, l in enumerate(lines):
+        b = _bare(l)
+        if b.count("?") == 1 and b.count(":") == 1 and not _in_comment(lines, i):
+            m = re.search(r"\?[^:;]+?( : (\S[^;:?,()]*?))\s*[,);]", b)      # the false value ends at a comma or bracket
+            if m and not re.search(r"\bcase\b|\bdefault\b", b) and l[m.start(1):m.end(1)] == b[m.start(1):m.end(1)]:   # no string in it
+                cand.append((i, m))
+    if not cand:
+        return None
+    i, m = R.choice(cand)
+    out = lines[:]
+    out[i] = lines[i][:m.start(1)] + lines[i][m.end(1):]
+    q, other = _quote(out[i]), lines[i][m.start(2):m.end(2)]
+    why = pick(f"{q} on line {i + 1} has a `?` but no `:`. The conditional operator always has two parts after the condition: the "
+               f"value when it is true and, after `:`, the value when it is false. Adding `: {other}` fixes the build.",
+               f"{q} on line {i + 1} has a `?` with no matching `:`. Without the value for the false case the compiler cannot finish "
+               f"the expression. Writing `: {other}` before the end fixes the build.")
+    return out, why
+
+
+def _fix_dos_screen(lines, src):
+    if "int main(void) {" not in lines or "#include <stdio.h>" not in lines or "conio" in src:
+        return None
+    h = max(i for i, l in enumerate(lines) if l.startswith("#include")) + 1
+    out = lines[:h] + ["#include <conio.h>"] + lines[h:]
+    k = out.index("int main(void) {") + 1
+    out = out[:k] + ["    clrscr();"] + out[k:]
+    why = pick(f"`clrscr();` on line {k + 1} clears the screen with a function from old DOS compilers. `<conio.h>` on line {h + 1} "
+               f"is their header. Neither is part of standard C, so a modern compiler does not have `clrscr()` (and often not "
+               f"`conio.h` either). Removing both lines fixes the build.",
+               f"`#include <conio.h>` on line {h + 1} and `clrscr();` on line {k + 1} come from old DOS compilers, not from standard C. "
+               f"Today's compilers stop at them, and the program does not need them, so deleting both lines fixes the build.")
+    return out, why
+
+
+NEW_FIX_KINDS = {"struct_semicolon": _fix_struct_semicolon, "case_colon": _fix_case_colon, "include_hash": _fix_include_hash,
+                 "param_type": _fix_param_type, "define_semicolon": _fix_define_semicolon, "dot_arrow": _fix_dot_arrow,
+                 "struct_keyword": _fix_struct_keyword, "ternary": _fix_ternary, "dos_screen": _fix_dos_screen}
 
 
 FIX_MAX_SOURCE = 1400
@@ -43574,6 +43782,70 @@ def make_hybrid(seed, tests, taken):
     return make_area(seed, 531, "hybrid", MIXED_KINDS, MIXED_QA, 4200, 110, 24, tests, taken)
 
 
+# ---- more hybrid programs
+MORE_HYBRIDS = 2000           # extra programs of each hybrid kind
+
+
+def make_more_hybrids(seed, tests, docs):
+    """More hybrid programs of both kinds, with their own random sequence: pieces of C topics joined into one program
+    (t_hybrid), and programs that join the newer areas (MIXED_KINDS). They come after everything else, so the earlier
+    documents and the test items stay as they were. Held-out topic pairs and piece pairs stay out (left_out()), and so
+    does any program that a test item asks for. Returns (documents, checks to run)."""
+    state = R.getstate()
+    R.seed(seed + 61)
+    rng = random.Random(seed + 62)
+    unseen = [u.lower().rstrip(".") for u in UNSEEN_CAPTIONS]
+    have = set(docs)
+    test_caps = {base_caption(t["caption"]) for t in tests if t.get("caption")}
+    test_code = {t["prompt"] for t in tests if t.get("prompt")}
+    asked_in_test = lambda cap: cap is not None and base_caption(cap) in test_caps
+    out, checks, tries = [], [], 0
+    while len(out) < MORE_HYBRIDS and tries < MORE_HYBRIDS * 20:
+        tries += 1
+        got = make_program_v2(t_hybrid)
+        if got is None:
+            continue
+        doc, source, stdin, expected, sig = got
+        more = list(MORE_INPUTS)
+        if left_out(t_hybrid, sig, doc):
+            continue
+        doc = reword(doc)
+        cap = caption_of(doc)
+        if (doc in have or len(doc) > MAX_DOC or any(u in doc.lower() for u in unseen) or asked_in_test(cap)
+                or (cap and README_TASKS.search(cap.lower()))):
+            continue
+        have.add(doc)
+        out.append(doc)
+        checks.append((source, stdin, expected, "t_hybrid", more))
+    out, checks = vary_docs(out, checks, seed + 63)
+    first = len(out)
+    bag = [f for f, w in MIXED_KINDS for _ in range(w)]
+    misses, sources = 0, set()
+    while len(out) < first + MORE_HYBRIDS and misses < 40 * MORE_HYBRIDS:
+        f = rng.choice(bag)
+        made = f(rng)
+        if made is None:
+            misses += 1
+            continue
+        caps, headers, plan, code, why, stdin, printed = made
+        source = "".join(f"#include <{h}>\n" for h in headers.split()) + "\n" + code
+        if source in test_code or any(asked_in_test(c) for c in caps):
+            misses += 1
+            continue
+        tail = comment_block("Explanation", why) + f"\n{END}\n"
+        head, _, rest = source.partition("\n\n")
+        doc = source + tail if rng.random() < 0.2 else f"/* Caption: {casual(rng.choice(caps))} */\n{head}\n\n{plan_block(plan)}\n{rest}{tail}"
+        if doc in have or source in sources:
+            misses += 1
+            continue
+        have.add(doc)
+        sources.add(source)
+        out.append(doc)
+        checks.append((source, stdin, printed, "hybrid_" + f.__name__))
+    R.setstate(state)
+    return out, checks
+
+
 # ---- more than one way to write the same thing
 # A share of the finished training programs gets another plan layout or another common code style. This runs after
 # everything is made, with its own random sequence, so the programs and the test items themselves do not change.
@@ -43657,6 +43929,79 @@ def vary_docs(docs, checks, seed):
     return docs, checks
 
 
+MORE_FIXES_NEW, MORE_FIXES_OLD, MORE_FIX_TESTS = 900, 400, 15    # per kind: new kinds, the first six again, tests per new kind
+
+
+def make_more_fixes(seed, tests, docs):
+    """More build-error documents with their own random sequence: the newer kinds of mistakes (NEW_FIX_KINDS) and some
+    more of the first six. They come after everything else, so the earlier documents and test items stay as they were.
+    Programs from left-out combinations, or that a test item asks for, become test items of the new kinds only.
+    Returns (documents, test items, checks to run)."""
+    state = R.getstate()
+    R.seed(seed + 71)
+    rng = random.Random(seed + 72)
+    kinds = dict(FIX_KINDS, **NEW_FIX_KINDS)
+    want = {k: (MORE_FIXES_NEW if k in NEW_FIX_KINDS else MORE_FIXES_OLD) for k in kinds}
+    want_tests = {k: MORE_FIX_TESTS for k in NEW_FIX_KINDS}
+    fams = [f for f in list(NEW_FAMILIES) + [f for f in ROUND4 if f not in (t_hybrid, t_hybrid_net)] + list(ROUND5)
+            if f.__name__ not in LINUX_ONLY]
+    test_caps = {base_caption(t["caption"]) for t in tests if t.get("caption")}
+    seen = {d.split("\n/* Error:")[0] for d in docs if "/* Fixed program: */" in d}
+    seen |= {t["prompt"].split("\n/* Error:")[0] for t in tests if t.get("kind") == "fix"}
+    unseen = [u.lower().rstrip(".") for u in UNSEEN_CAPTIONS]
+    out, new_tests, checks, tries = [], [], [], 0
+    while (any(want.values()) or any(want_tests.values())) and tries < 300000:
+        tries += 1
+        task = rng.choice(fams)
+        got = make_program_v2(task)
+        if got is None:
+            continue
+        doc, source, stdin, expected, sig = got
+        headers = set(re.findall(r"#include <(.*?)>", source))
+        if re.search(r"^\s*#\s*(if|ifdef|ifndef)\b", source, re.M):
+            continue
+        if expected is None or len(source) > FIX_MAX_SOURCE or split_files(source) or not headers <= FIX_HEADERS:
+            continue
+        if any(u in doc.lower() for u in unseen):
+            continue
+        cap = caption_of(doc)
+        test_only = left_out(task, sig, doc) or (cap is not None and base_caption(cap) in test_caps)
+        need = want_tests if test_only else want
+        order = [k for k in kinds if need.get(k)]
+        rng.shuffle(order)
+        lines = source.rstrip("\n").split("\n")
+        for k in order:
+            made = kinds[k](lines, source)
+            if made is None:
+                continue
+            broken, why = "\n".join(made[0]) + "\n", made[1]
+            shown = number_lines(broken)
+            tail = f"\n{error_block(why)}\n/* Fixed program: */\n{source.rstrip()}\n{END}\n"
+            if shown in seen or len(broken.rstrip() + tail) > MAX_DOC:
+                break
+            seen.add(shown)
+            need[k] -= 1
+            # Some C libraries also declare abs() and labs() in <math.h>, so without <stdlib.h> such a program still
+            # builds there. It would be a poor example, so it is left out (after it was made, so the rest stay the same).
+            builds_elsewhere = (k == "include" and "#include <stdlib.h>" not in broken and "#include <math.h>" in broken
+                                and re.search(r"\bl?abs\s*\(", broken) is not None)
+            # gcc only warns when the last member of a struct has no ';', so that example would build there.
+            changed = next((j for j, (x, y) in enumerate(zip(made[0], lines)) if x != y), None)
+            after = next((l.strip() for l in made[0][changed + 1:] if l.strip()), "") if changed is not None else ""
+            last_member = k == "semicolon" and re.fullmatch(r"\}\s*(\w+\s*(\[[^\]]*\])?\s*(=.*)?)?;", after) is not None
+            if builds_elsewhere or last_member:
+                break
+            if test_only:
+                new_tests.append({"kind": "fix", "family": k, "set": "more_fixes", "prompt": shown + "\n/* Error:",
+                                  "stdin": stdin, "expected": expected, "reference": shown + tail})
+            else:
+                out.append(shown + tail)
+                checks += [(broken, BUILD_ONLY, MUST_FAIL, task.__name__), (source, stdin, expected, task.__name__)]
+            break
+    R.setstate(state)
+    return out, new_tests, checks
+
+
 def make_fixes(seed, held):
     """Build-error documents: a broken program, "/* Error: ... */", "/* Fixed program: */" and the corrected one.
     held: captions of the test programs, which are never used for training."""
@@ -43685,11 +44030,12 @@ def make_fixes(seed, held):
             continue
         broken, why, kind = got
         seen.add(broken)
-        text = f"{broken.rstrip()}\n{comment_block('Error', why)}\n/* Fixed program: */\n{source.rstrip()}\n{END}\n"
-        if len(text) > MAX_DOC or any(u.lower().rstrip(".") in doc.lower() for u in UNSEEN_CAPTIONS):
-            continue
+        tail = f"\n{error_block(why)}\n/* Fixed program: */\n{source.rstrip()}\n{END}\n"
+        if len(broken.rstrip() + tail) > MAX_DOC or any(u.lower().rstrip(".") in doc.lower() for u in UNSEEN_CAPTIONS):
+            continue                                  # the length limit counts the code without its line numbers
+        text = number_lines(broken) + tail
         if test_only:
-            tests.append({"kind": "fix", "family": kind, "prompt": broken.rstrip() + "\n/* Error:", "stdin": stdin, "expected": expected, "reference": text})
+            tests.append({"kind": "fix", "family": kind, "prompt": number_lines(broken) + "\n/* Error:", "stdin": stdin, "expected": expected, "reference": text})
         else:
             docs.append(text)
             checks += [(broken, BUILD_ONLY, MUST_FAIL, task.__name__), (source, stdin, expected, task.__name__)]
@@ -43908,7 +44254,22 @@ def make_v3(seed):
     mark_structure(docs, tests)
     random.Random(seed + 34).shuffle(docs)
     docs, tests = finish(docs, tests)
-    return docs, tests, checks
+    # More hybrid programs, added at the end so that every document before them stays where it was.
+    more_docs, more_checks = make_more_hybrids(seed, tests, docs)
+    more_docs = [right_ordinals(d) if "th" in d else d for d in add_working(more_docs)]
+    # More build-error documents, also at the end: the newer kinds of mistakes and more of the first six.
+    fix2_docs, fix2_tests, fix2_checks = make_more_fixes(seed, tests, docs + more_docs)
+    more_docs += [right_ordinals(d) if "th" in d else d for d in add_working(fix2_docs)]
+    for t in fix2_tests:
+        t["prompt"], t["reference"] = right_ordinals(t["prompt"]), right_ordinals(t["reference"])
+    tests += fix2_tests
+    more_checks += fix2_checks
+    code = lambda text: text.partition("/* Fixed program: */")[2] or text
+    seen_now = {skeleton(d) for d in more_docs if "int main" in d}
+    for t in tests:              # a test program whose structure these programs bring into training now counts as "seen"
+        if t.get("structure") == "new" and skeleton(code(t["reference"])) in seen_now:
+            t["structure"] = "seen"
+    return docs + more_docs, tests, checks + more_checks
 
 
 def left_out(task, sig, doc):

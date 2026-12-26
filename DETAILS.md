@@ -16,7 +16,7 @@ The whole path for version 3, with the section that explains each part:
 | [3. Sub-words](#-3-from-characters-to-sub-words) | [9. Checking the output](#-9-checking-the-output) | [14. Things to try](#-14-things-to-try) |
 | [4. The model](#️-4-the-model-a-decoder-only-transformer) | [10. Declining](#-10-declining) | [15. Glossary](#-15-glossary) |
 | [5. Training](#-5-training) | [11. The app](#-11-the-app-apppy) | [16. References](#-16-references) |
-| [6. Preventing overfitting](#️-6-how-overfitting-was-kept-down) |  |  |
+| [6. How overfitting was kept down](#️-6-how-overfitting-was-kept-down) |  |  |
 
 ## 🎯 1. Model abilities
 
@@ -50,7 +50,7 @@ Version 3 also learned to repair programs that do not build. This works from Pyt
 
 | Ability | What to send | What the model writes |
 |---|---|---|
-| 🔧 Fix a build error | the broken code, then `/* Error:` | what is wrong, then `/* Fixed program: */` and the corrected code |
+| 🔧 Fix a build error | the broken code, with its number in front of each line | what is wrong, then `/* Fixed program: */` and the corrected code |
 
 The model was not given any rules about C. It learned them by continuing examples like the ones above.
 
@@ -99,10 +99,10 @@ What the version 3 file holds:
 
 | Kind of example | Number | What it teaches |
 |---|---|---|
-| ✍️ Programs with a caption | 424,845 | plan, write and explain |
-| 📖 Code with an explanation only | 152,057 | explain code that has no caption |
+| ✍️ Programs with a caption | 428,490 | plan, write and explain |
+| 📖 Code with an explanation only | 152,412 | explain code that has no caption |
 | 💬 Questions and answers | 118,076 | 764 topics, each asked in many ways |
-| 🔧 Program repair | 6,000 | go from a compiler message to a corrected program |
+| 🔧 Program repair | 16,497 | find and fix build errors, across 15 kinds of mistakes |
 | 🤷 "Not trained on this topic" answers | 7,309 | decline requests and questions outside the data |
 
 [VERSIONS.md](VERSIONS.md) lists the topics that each version added.
@@ -129,7 +129,7 @@ Every different program in the version 3 dataset and its test file, about 506,00
 | | Version 1 | Version 2 | Version 3 |
 |---|---|---|---|
 | Script | `make_c_dataset.py` | `v2/make_c_dataset.py` | `v3/make_c_dataset.py` |
-| Programs | 10,000 from 36 task families | about 141,000 from 62 families | about 577,000 from more than 470 families |
+| Programs | 10,000 from 36 task families | about 141,000 from 62 families | about 581,000 from more than 470 families |
 | Correct output known | no | yes, worked out in Python | yes, worked out in Python |
 | Checked by running | compiled only | 3,000 sampled programs run, all matched | every different program, about 506,000, nearly all with memory checks |
 | Kept out for the test | six test captions | 1 in 20 combinations (1 in 8 for twists) | the same, plus whole topic pairs for hybrid programs |
@@ -185,10 +185,10 @@ model:
 
 | Setting | Version 1 | Version 2 | Version 3 | What it does |
 |---|---|---|---|---|
-| 📏 Window (`BLOCK_SIZE`) | 1,024 | 2,048 | 2,048 | how many units the model sees at once; a larger window fits longer programs |
-| 🔢 Width (`N_EMBD`) | 384 | 448 | 768 | how many numbers describe each position; more numbers hold finer detail |
+| 📏 Window (`BLOCK_SIZE`) | 1,024 | 2,048 | 2,048 | how many units the model sees at once. A larger window fits longer programs |
+| 🔢 Width (`N_EMBD`) | 384 | 448 | 768 | how many numbers describe each position. More numbers hold finer detail |
 | 👀 Heads (`N_HEAD`) | 6 | 7 | 12 | how many things each block can follow at once, with 64 numbers per head |
-| 🧱 Blocks (`N_LAYER`) | 6 | 8 | 12 | how many transformer blocks are stacked; more blocks allow more steps of processing |
+| 🧱 Blocks (`N_LAYER`) | 6 | 8 | 12 | how many transformer blocks are stacked. More blocks allow more steps of processing |
 
 The hyperparameters of training are in [section 5.4](#54-training-in-stages), and those of writing an answer in
 [section 7](#️-7-generating).
@@ -224,6 +224,24 @@ y = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=DROPOUT if
 y = y.transpose(1, 2).contiguous().view(B, T, C)            # glue the heads back together
 ```
 
+Line by line, with version 3's sizes (768 numbers per sub-word, 12 heads of 64 numbers each):
+
+- 📐 `B, T, C`: B is how many text windows are processed together, T how many sub-words each window holds (up to
+  2,048), and C how many numbers describe each sub-word (768).
+- 🔑 `q, k, v`: one layer turns each sub-word's 768 numbers into three sets of 768, the query, key and value. In
+  `count++;`, the query of `count` can ask "where was this variable declared?", and the key of `count` in
+  `int count = 0;` can answer it.
+- 🍰 `view(...).transpose(1, 2)`: cuts the 768 numbers into 12 heads of 64 and moves the head number forward, to
+  (B, 12, T, 64), so each head works on its own.
+- 🧮 `scaled_dot_product_attention`: in every head, each query is compared with the keys, softmax turns the scores
+  into weights, and the values are mixed by those weights. `is_causal=True` hides later sub-words, so a `}` can look
+  back at its `{` but never ahead.
+- 🕳️ `dropout_p`: in training, a random share of the attention weights is set to zero, so the model cannot lean on
+  one single match. Version 3 sets it to 0, because its data is large and varied, and it is always 0 when the model
+  writes code.
+- 🧵 `transpose(1, 2).contiguous().view(B, T, C)`: undoes the split, placing the 12 heads' 64 numbers side by side
+  again as 768 per sub-word. `contiguous()` first copies the numbers into that order in memory, which `view` needs.
+
 The match score is the dot product of query and key, divided by the square root of the head size (8 for 64
 numbers) so the scores stay in a range where softmax still spreads the weight.
 
@@ -252,6 +270,16 @@ Why LayerNorm and not batch normalization? Both keep the numbers in a steady ran
 In training, the model reads many texts at a time. In the app, it writes one answer at a time. LayerNorm works the same way
 in both, so it suits a model that writes text.
 
+LayerNorm step by step, for one sub-word such as the `{` after `int main(void)`:
+
+- ➗ Center and scale: its 768 numbers have their average subtracted and are divided by their spread, so they sit
+  around 0 with a spread of about 1.
+- 🎚️ Learned adjustment: two learned sets of 768 numbers, a scale and a shift, then set the range that suits each
+  layer best.
+- 🔁 Where it is used: each of the 12 blocks has two, `ln1` before attention and `ln2` before the feed-forward layer,
+  and `ln_f` comes once more before the final layer. A program of 2,000 sub-words and a one-line answer get exactly
+  the same treatment, one position at a time.
+
 ### 4.4 The final layer and softmax
 
 The last layer works out how likely each possible next unit is, in two steps:
@@ -267,6 +295,21 @@ A small example with three units. A lower temperature makes the best choice stan
 | Raw score | 2.0 | 1.0 | 0.1 |
 | After softmax | 0.66 | 0.24 | 0.10 |
 | After softmax, temperature 0.7 | 0.77 | 0.18 | 0.05 |
+
+The same with C code. After `for (int i = 0; i < n; i`, suppose the three likeliest next sub-words get these scores
+(the probabilities are rounded, and all other sub-words get almost nothing):
+
+| | `++` | `+=` | `--` |
+|---|---|---|---|
+| Raw score | 9.1 | 6.0 | 4.2 |
+| After softmax | 0.95 | 0.04 | 0.01 |
+
+- 🪄 How: each score becomes e to the power of that score, and each result is divided by the sum of them all. A score
+  3 points higher ends up about 20 times more likely, so the best fit stands out.
+- 🥇 Writing: the next sub-word is picked from these probabilities, here almost always `++`. Temperature and top-k
+  ([section 7](#️-7-generating)) shape that pick.
+- 🔬 Training: the loss looks at the probability given to the real next sub-word. If the real one is `++`, 0.95 gives
+  a small loss (0.05). With only 0.01, the loss would be large (4.6), and the weights would move to raise it.
 
 ### 4.5 Where the 99.2M parameters are (version 3)
 
@@ -287,7 +330,7 @@ explanations. A larger model can hold more patterns, and needs more varied examp
 | | Version 1 | Version 2 | Version 3 |
 |---|---|---|---|
 | 🧠 Parameters | 11.1M | 20.3M | 99.2M |
-| 📚 Dataset size | 9 MB | 166 MB | 944 MB |
+| 📚 Dataset size | 9 MB | 166 MB | 977 MB |
 | 🧩 Kinds of tasks | 36 | 62 | more than 470 |
 | ⚖️ Characters of text per parameter | about 0.9 | about 8 | about 9 |
 | 🎯 What the size is suited to | short, familiar tasks | more topics, and twists on known tasks | many topics, longer programs, and tasks that bring several skills together |
@@ -306,11 +349,21 @@ whole, not the share of one setting. 99.2M parameters is also a practical size: 
 ## 🚀 5. Training
 
 Training shows the model windows of real text and asks it to predict every next unit. The target is the same
-window shifted by one, so one window holds thousands of small tasks at once:
+window shifted by one, so one window holds thousands of small tasks at once. Versions 1 and 2 read characters, so
+each unit is one character:
 
 | Input (x) | i | n | t | ␣ | m | a | i | n |
 |---|---|---|---|---|---|---|---|---|
 | Target (y) | n | t | ␣ | m | a | i | n | ( |
+
+Version 3 reads sub-words, so the same idea works on larger pieces. `int main(void) {` is 16 characters but only
+6 sub-words, so each prediction covers more text, and a window of the same length holds about 2.8 times more code:
+
+| Input (x) | int | ␣main | ( | void | ) |
+|---|---|---|---|---|---|
+| Target (y) | ␣main | ( | void | ) | ␣{ |
+
+A sub-word can start with a space, as in ␣main: the space belongs to the word that follows it.
 
 Every training step does four things.
 
@@ -319,7 +372,8 @@ Every training step does four things.
    would be a perfect prediction.
 3. ↩️ Backpropagation: working backwards from the loss through every layer, the chain rule gives each of the millions
    of weights its gradient, which says how the loss changes if that weight changes a little.
-4. 👣 Optimizer step: AdamW moves every weight a small step against its gradient.
+4. 👣 Optimizer step: AdamW moves every weight a small step against its gradient, the direction that lowers the loss.
+   Gradients that are too large are first scaled down (clipping), so one unusual batch cannot push the weights too far.
 
 *From the version 3 training script*
 
@@ -337,10 +391,10 @@ scaler.step(opt)
 The optimizer decides how far each weight moves in every training step. The basic method, gradient descent, uses the same
 step size for all weights. AdamW gives each weight its own step size:
 
-- 🧭 Steady direction: if recent steps all pointed the same way, the weight takes a larger step.
-- 🌊 Changing direction: if recent steps kept switching, the weight takes a smaller, more careful step.
-- 🪶 Weight decay (the "W"): every step also pulls the weights slightly toward zero. This keeps them small, which favors
-  simple patterns over memorized details.
+- 🧭 Steady direction: when a weight's last few steps all point the same way, it moves faster.
+- 🌊 Changing direction: when its steps keep flipping back and forth, it slows down and moves more carefully.
+- 🪶 Weight decay (the "W"): each step also nudges every weight a little toward zero. Small weights favor simple, general
+  patterns over memorized details.
 
 Version 3 uses weight decay only on the large weight tables (matrices), not on the small helper values (biases and
 LayerNorm):
@@ -382,23 +436,24 @@ The learning rate sets the general size of the steps. It changes during training
 ### 5.4 Training in stages
 
 Versions 2 and 3 train in stages. Each new stage starts from the weights of the one before, adds new examples and uses a
-lower learning rate, so the model learns new topics while it keeps practicing the earlier ones. Version 3 has seven stages.
+lower learning rate, so the model learns new topics while it keeps practicing the earlier ones. Version 3 has eight stages.
 Stages 5 and 6 were averaged, which kept the strengths of both, and stage 7 starts from that average and adds the 14 newest
-areas, from statistics to robotics.
+areas, from statistics to robotics. Stage 8 adds build-error examples, among them 9 newer kinds of mistakes, and
+4,000 more programs that combine topics.
 
 | Setting | Version 1 | Version 2 | Version 3 | What it does |
 |---|---|---|---|---|
-| 👣 Steps (`MAX_ITERS`) | 8,000 | 24,000 (stage 2 from step 18,000) | 52,000 in seven stages (the first: 12,000 from scratch, about 6.5 hours; the last: 9,000, about 5 hours) | how many times the weights are updated |
-| 🧺 Text per step (`BATCH_SIZE` × `BLOCK_SIZE`) | 16 windows × 1,024 characters | 8 windows × 2,048 characters | 32 windows × 2,048 sub-words (2 GPUs × 4 × 4) | how much text each update learns from; more text gives a steadier direction |
-| 🏃 Peak learning rate (`LEARNING_RATE`) | 0.001 | 0.001, then 0.0003 in stage 2 | 0.0006 in the first stage, 0.00015 in the last | the largest size of a step; smaller in later stages, to protect what was learned |
+| 👣 Steps (`MAX_ITERS`) | 8,000 | 24,000 (stage 2 from step 18,000) | 59,500 in eight stages (the first 12,000 from scratch in about 6.5 hours, the last 7,500 in about 4 hours) | how many times the weights are updated |
+| 🧺 Text per step (`BATCH_SIZE` × `BLOCK_SIZE`) | 16 windows × 1,024 characters | 8 windows × 2,048 characters | 32 windows × 2,048 sub-words (2 GPUs × 4 × 4) | how much text each update learns from. More text gives a steadier direction |
+| 🏃 Peak learning rate (`LEARNING_RATE`) | 0.001 | 0.001, then 0.0003 in stage 2 | 0.0006 in the first stage, 0.00006 in the last | the largest size of a step, smaller in later stages, to protect what was learned |
 | 🪶 Weight decay | 0.1 | 0.1 | 0.1 (matrices only) | keeps the weights small, which favors simple patterns |
 | 💧 Dropout (`DROPOUT`) | 0.2 | 0.1 | 0 | switches off a random share of signals, so the model does not lean on a few of them |
 
 | Result | Version 1 | Version 2 | Version 3 |
 |---|---|---|---|
-| 📉 Final validation loss | 0.054 | 0.042 | 0.107 per sub-word |
+| 📉 Final validation loss | 0.054 | 0.042 | 0.105 per sub-word |
 
-![Training and validation loss of version 3 over 52,000 steps in seven stages, with the learning rate of each stage below](images/training_v3.png)
+![Training and validation loss of version 3 over 59,500 steps in eight stages, with the learning rate of each stage below](images/training_v3.png)
 
 | | In the chart | What it means |
 |---|---|---|
@@ -406,15 +461,17 @@ areas, from statistics to robotics.
 | 🟠 | Training loss | Measured on examples the model practices with. |
 | 🔵 | Validation loss | Measured on examples held back from that stage. It stays close to the orange line, so the model learns general patterns and does not only memorize. |
 | ⤴️ | A jump at the start of a stage | New topics have arrived. The model learns them within a few thousand steps. |
-| ✅ | The end of each stage | Stages 1 to 6 each end lower than the one before, from 0.112 to 0.102. Stage 7 brings 14 new areas, so its validation examples are new too, and it ends at 0.105. |
+| ✅ | The end of each stage | Stages 1 to 6 each end lower than the one before, from 0.112 to 0.102. Stage 7 brings 14 new areas, so its validation examples are new too, and it ends at 0.105. Stage 8 also ends at 0.105 while it learns the new build-error examples. |
 | 🏃 | Learning rate, the lower curve | How big each learning step is: big steps first to learn quickly, then smaller ones to refine. |
 
 The first steps, where the loss falls from above 0.7, are outside the picture. Each stage has its own validation examples.
 
 ⚖️ Stage 7 starts from the average of stages 5 and 6, which gave the best overall result of those stages in the tests that
-build and run the programs. The released weights are the end of stage 7. On the same tests, they write more programs right
-on the first try than the average did (591 instead of 584 of 797), and 124 of 154 in the newest areas, where the average
-had none.
+build and run the programs. Stage 8 starts from the end of stage 7. It adds 10,497 new build-error examples, among them 9 newer kinds of mistakes,
+writes the number of each line in front of the 6,000 earlier ones, and adds 4,000 more programs that combine topics. The
+released weights are from step 7,500 of stage 8, where the validation loss was lowest. On the same tests as stage 7, they
+fix 113 of 135 build errors of the newer kinds, write 132 instead of 124 of 154 programs right in the newest areas, and
+answer 559 instead of 549 of 613 questions.
 
 Validation losses of versions 1 and 2 are per character and version 3's is per sub-word. A sub-word carries more
 text, so it is harder to predict, and the numbers cannot be compared across that change.
@@ -427,7 +484,7 @@ things work against it:
 1. 🎲 Varied data: the generator varies values, names, types, wording and program layout, so there is no single text
    to memorize.
 2. 🔎 A validation split: 10% of the programs in versions 1 and 2, 2% of the examples in version 3 (about 6,500 in the last stage) are
-   never trained on. Their loss is measured every few hundred steps next to the training loss; if the two drift
+   never trained on. Their loss is measured every few hundred steps next to the training loss. If the two drift
    apart, the model is memorizing. In all three versions they stayed close together.
 3. 🏅 The best checkpoint: `best.pt` is the weights with the lowest validation loss, not the last ones.
 4. ⚖️ Weight decay: keeps weights small, which favors simpler patterns.
@@ -530,22 +587,25 @@ return picked[len(prefix) - 1:].mean().item()
 |---|---|---|---|
 | Model's own decline | no | yes (4,500 examples) | yes (7,309 examples) |
 | Familiarity notes | no | caption, question and code | caption, question and code |
-| Unknown topics declined | always answers | 6 of 12 | 65 of 80 |
+| Unknown topics declined | always answers | 6 of 12 | 63 of 80 |
 
 ## 💻 11. The app (`app.py`)
 
 The Streamlit app runs the trained model on a laptop CPU, with no internet connection needed after the download.
 
 - 📦 Finding the model: it looks for a newly trained `weights/best.pt`, then the published version 3, 2 or 1 files. A
-  checkpoint carries its settings and vocabulary inside; published files come as safetensors weights, a
+  checkpoint carries its settings and vocabulary inside. Published files come as safetensors weights, a
   `config.json` and, for version 3, a `tokenizer.json`.
 - 🔐 Checking the files: `files_match()` compares the downloaded files with their published SHA-256 checksums and shows a
   note if they differ.
 - ⚡ Loading once: `@st.cache_resource` keeps the loaded model in memory across clicks and browser tabs.
-- 🚦 One answer at a time: a lock lets one request use the model at a time; building and running the programs happens
+- 🚦 One answer at a time: a lock lets one request use the model at a time. Building and running the programs happens
   outside the lock, so other tabs are not kept waiting.
 - 🔗 Matching results: each result is stored with the request it answers (caption, input, settings), and shown only
   while that request is unchanged.
+- 🔧 Fixing code: the app finds the changed lines itself, by comparing the pasted code with the fixed program
+  (`changed_lines()`), and shows them as, for example, "Changed: line 12". The model's explanation is shown without
+  the line numbers it names, because those are not always the right ones.
 - 🛡️ Running programs: only when the app is served on this computer alone (127.0.0.1). Each program runs in a new
   temporary folder that is deleted afterwards, with a time limit, a 64 KB output limit, and every process it started
   stopped at the end. CPU time, memory and the number of processes are limited too: with `ulimit` on Linux and macOS
@@ -559,19 +619,20 @@ with st.spinner("Building and running the programs..."):      # outside the lock
     runs = [run_program(o, RUNNER, program_input) if RUNNER and not is_refusal(o) else None for o in outs]
 ```
 
-These screenshots show the app with version 3 on a laptop CPU, with the default settings and seed 1337. The app uses Streamlit's dark theme here. Light or dark can be chosen in the app's menu
+These screenshots show the app with version 3 on a laptop CPU, with the default settings and seed 1337, unless a caption names another seed. The app uses Streamlit's dark theme here. Light or dark can be chosen in the app's menu
 (⋮ → Settings).
 
-Write a program, for a request kept out of training: the model writes a plan, the code and an explanation. Three programs were written, built and run, and all
-three printed the same output. The explanation names the key idea of a stack and quotes the first and last lines exactly.
+Write a program, for a request kept out of training, with seed 1: the model writes a plan, the code and an explanation. Three programs were written, built and
+run, and all three printed the same output. The explanation names the key idea of a stack, gives the right number of lines and quotes the first and last
+lines exactly.
 
-![Writing a program for an array stack of size 3 with five pushes; three of three programs printed the same output](images/app_write.png)
+![Writing a program for an array stack of size 3 with five pushes, and three of three programs printed the same output](images/app_write.png)
 
 Give the programs some input: the request here is for a program that reads an HTTP request, the text a browser sends to a web
 server. The text typed in the box "Input for the programs" goes to all three programs, and all three find the right method,
 path, query, host and number of headers. The task is familiar from training, and the input is new.
 
-![Writing a program that reads an HTTP request from the input box and prints its parts; three of three programs printed the same output](images/app_input.png)
+![Writing a program that reads an HTTP request from the input box and prints its parts, and three of three programs printed the same output](images/app_input.png)
 
 Combine topics: run-length coding and XOR never appear together in training. The program prints every step, so the app gives
 those real values to the model when it writes the explanation.
@@ -582,12 +643,17 @@ A hybrid of two of the newest areas: a cosine transform turns eight pixels into 
 and the program rebuilds the pixels with an error of at most 3. These exact pixels never appear in training. All three
 programs printed the same correct output, and every number in the explanation matches it.
 
-![Writing a program that compresses eight pixels with a cosine transform and rebuilds them; three of three programs printed the same output](images/app_compress.png)
+![Writing a program that compresses eight pixels with a cosine transform and rebuilds them, and three of three programs printed the same output](images/app_compress.png)
 
 Explain code, with the program run first: the explanation follows the real values of each step, from the start to the
 last line. This program is also kept out of training.
 
 ![Explaining a program that applies ReLU and then a 1 2 1 convolution, next to its actual output](images/app_explain.png)
+
+Fix a build error: gcc's message, the changed line found by comparing the two programs, the model's explanation and
+the fixed program, checked to build. This program is a test item, kept out of training.
+
+![Fixing a program where printf is misspelled on line 12: the app shows Changed: line 12, and the fixed program builds](images/app_fix.png)
 
 Ask a question about one of the topics in the dataset:
 
@@ -632,7 +698,7 @@ python v3/learn_from_ratings.py
 - 🎯 The method is direct preference optimization (DPO). Small updates make the better answer more likely and the worse one
   less likely, compared with the model before the ratings. Unlike RLHF (reinforcement learning from human feedback), it needs
   no separate reward model, so it runs on a laptop.
-- 🛑 Training stops once every better answer is clearly preferred, so the model changes as little as possible.
+- 🏁 Training stops once every better answer is clearly preferred, so the model changes as little as possible.
 - 💾 The result goes to `weights/rated/`. The model it started from stays unchanged. To use the new one, set `CHECKPOINT` to
   `weights/rated/c_caption_transformer.safetensors` before starting the app.
 
@@ -662,25 +728,25 @@ strictly than the one before it.
 | Programs written per request | up to 5, until one compiles | 5 | 5 |
 | Also tested | new wordings | explanations, questions, untrained topics | the same, plus new topics, combined topics and build errors |
 
-### How one request is tested
+### 13.1 How one request is tested
 
 1. ✍️ The model writes 5 programs for the request.
 2. 🔨 Each program is compiled and run.
 3. 🎯 Each output is compared with the correct one, character for character.
 4. 🗳️ If at least 3 programs print the same output, that counts as the model's answer. Otherwise it counts as "not sure".
 
-### How to read the results
+### 13.2 How to read the results
 
 | Number | Meaning |
 |---|---|
 | First program right | how often the first try is correct, without any checking |
 | Answered | how often at least 3 of the 5 programs agree |
-| Right when answered | how often an agreed answer is correct; this is closest to using the app |
+| Right when answered | how often an agreed answer is correct. This is closest to using the app |
 
 Validation loss (section 5) is a different measure. It shows how well the model predicts the next piece of text, and is
 used during training. The tests above show whether the programs work.
 
-### The version 3 test file
+### 13.3 The version 3 test file
 
 The generator writes the tests to `c_caption_heldout_v3.jsonl`, one per line:
 
@@ -689,7 +755,7 @@ The generator writes the tests to `c_caption_heldout_v3.jsonl`, one per line:
 | `familiar` | a request like the training data, with other values | the program prints exactly the right output |
 | `program` | a request kept out of training | the program prints exactly the right output |
 | `explain` | code kept out of training | the explanation states the first and last line of the real output |
-| `qa` | a question wording kept out of training | the model answers; its words are compared with a reference answer |
+| `qa` | a question wording kept out of training | the model answers, and its words are compared with a reference answer |
 | `fix` | a program that does not build | the corrected program builds and prints the right output |
 | `unknown`, `unknown_question` | an untrained topic | the model declines |
 
@@ -724,7 +790,7 @@ The results of all versions are in [VERSIONS.md](VERSIONS.md).
 | Logit | The raw score for one possible next token, before softmax. |
 | Parameter (weight) | A number the model learns during training. |
 | Hyperparameter | A number chosen by a person before training or writing, such as the window size or the temperature. |
-| Gradient | How the loss changes when one weight changes a little; backpropagation computes it for every weight. |
+| Gradient | How the loss changes when one weight changes a little. Backpropagation computes it for every weight. |
 | Validation set | Examples never trained on, used to see whether the model learns or memorizes. |
 | Held-out test | Requests kept out of training, checked by running the programs the model writes. |
 | Checkpoint | A saved copy of the weights (best.pt, latest.pt). |
