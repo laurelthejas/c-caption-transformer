@@ -1,11 +1,11 @@
 # 📖🖋️ C-Caption Transformer: Learns C Programming Language and English Captions
 
-A transformer, built and trained from scratch, that writes C programs from English captions, plans its steps,
-explains code and answers questions about C. It runs on a laptop, with no internet connection needed after the download.
+A transformer, built and trained from scratch, that learns and writes C programs from English captions, plans its steps,
+explains code and answers questions about C. It also repairs C programs that do not build. It runs on a laptop, with no internet connection needed after the download.
 
 
 Ask for a program in plain English, and the model writes a plan, the code and an explanation. The first line
-below is the request; the model writes everything after it:
+below is the request, and the model writes everything after it:
 
 ```c
 /* Caption: Convert the times 12:00, 17:05 and 12:23 to 12-hour time with AM and PM. */
@@ -16,7 +16,6 @@ below is the request; the model writes everything after it:
    2. Use AM before 12 and PM from 12 on.
    3. Show the remainder by 12, with 12 in place of 0.
    4. Print the result. */
-
 int main(void) {
     const int times[][2] = {{12, 0}, {17, 5}, {12, 23}};
     int n = sizeof times / sizeof times[0];
@@ -28,26 +27,25 @@ int main(void) {
     }
     return 0;
 }
-
 /* Explanation: Hours from 12 on belong to PM. The remainder by 12 gives the hour on a
    clock face, and a remainder of 0 is written as 12. For example, 12:00 becomes 12:00 PM. */
 ```
 
-This request was never seen in training. The program compiles with gcc and prints exactly the expected output:
+This request was never seen in training, and the model wrote this with seed 4 (a setting in the app's sidebar). The
+program compiles with gcc and prints exactly the expected output:
 `12:00 = 12:00 PM`, `17:05 = 5:05 PM` and `12:23 = 12:23 PM`.
 
 The app then checks the programs before it shows one:
 
 ![How the app answers: the model writes several programs, gcc builds and runs them, and the app shows one when most of them agree. If they disagree, no program is shown as the answer, and a topic outside the training data is declined.](images/flow_answer.svg)
 
-There are three versions, each trained on more data with a larger model. Version 3 is the newest and the one to use.
-
-> 🎯 SCOPE: Every part is implemented and trained here end to end, from the dataset generator and tokenizer to the attention layers, training loop and app, at a scale that trains on free T4 GPUs. Real-world applications usually start from a large pretrained model and adapt it through fine-tuning, prompting or RAG.
+> 🎯 SCOPE: Every part is implemented and trained here end to end, from the dataset generator and tokenizer to the attention layers, training loop and app, at a scale that trains on free T4 GPUs, so every step can be studied and reproduced. Many applications start from a large pretrained model, and here the parts inside such a model are built and trained directly.
 
 | Where to go next | |
 |---|---|
 | 🖥️ Try the model on a local computer | [Run the app](#️-run-the-app) |
 | ☁️ Train the model on a free GPU | [Run the notebooks](#️-run-the-notebooks) |
+| 🪜 Choose between versions 1, 2 and 3 | [Which version to choose](#-which-version-to-choose) |
 | 📘 Learn how it works inside | [DETAILS.md](DETAILS.md) |
 | 📈 Compare versions 1, 2 and 3, with all results | [VERSIONS.md](VERSIONS.md) |
 | 🤗 Download the models and datasets | [Models](https://huggingface.co/laurelthejas/c-caption-transformer) and [datasets](https://huggingface.co/datasets/laurelthejas/c-caption-dataset) on Hugging Face |
@@ -59,16 +57,57 @@ There are three versions, each trained on more data with a larger model. Version
 - 🔬 Also covers statistics, numerical methods, linear algebra, transforms, image processing, computer vision, language
   processing, deep learning, generative and agentic AI, reinforcement learning, fuzzy logic, embedded devices and robotics,
   with programs that combine them.
-- 🎯 On requests from these areas kept out of training, 81% of the first programs printed exactly the right output.
+- 🎯 On requests from these areas kept out of training, 86% of the first programs printed exactly the right output.
 - 🧩 Combines steps from different topics in one program, such as "keep the even values, square each one, then print the sum".
-- 👣 Learned from explanations that follow the values step by step, such as `3+5=8, 8+2=10`.
-- 🔧 Learned to turn a compiler message into a corrected program.
+- 👣 Trained on step-by-step reasoning traces, such as `3+5=8, 8+2=10`, which show how each result comes about.
+- 🔧 Finds and fixes build errors from the code alone, across 15 kinds of mistakes.
 - 💬 Answers questions on 764 topics, and says so when a topic is outside its training.
 - 🗳️ Writes several programs for each request, runs them, and shows one only if most of them agree.
-- 💻 99.2M parameters, trained on two free T4 GPUs in about 28 hours. Using it needs no GPU: it runs on a laptop CPU.
+- 💻 99.2M parameters, trained on two free T4 GPUs in about 32 hours. Using it needs no GPU: it runs on a laptop CPU.
 
 Every different program in its dataset was built, and nearly all were also run with gcc's memory checks, to confirm that they
 print exactly what they should. [DETAILS.md](DETAILS.md#-2-the-dataset-generator) describes these checks.
+
+## 📊 Results
+
+Each program is compiled and run, and counts as right only if it prints exactly the right output. Every one of the 951
+test requests counts, including those that leave the values open.
+
+| Version 3 test | Result |
+|---|---|
+| Requests like the training data | 81% right on the first try (254 of 315), and 87% when it answers |
+| Requests kept out of training, earlier topics | 68% right on the first try (328 of 482), and 83% when it answers |
+| Of these, new combinations of steps from different topics | 74% right on the first try (59 of 80) |
+| Requests kept out of training, the 14 newest areas | 86% right on the first try (132 of 154), and 91% when it answers |
+| Build errors of 9 newer kinds of mistakes | 84% fixed (113 of 135) |
+| Questions kept out of training | 91% answered (559 of 613) |
+| Topics it was never trained on | 63 of 80 declined by the model itself |
+
+[VERSIONS.md](VERSIONS.md) has the full results of all three versions, side by side.
+
+On an 8-thread laptop CPU, version 3 took 5 to 7 seconds to write one program, about 7 seconds to write three at
+once, and about 1 second to answer a question.
+
+## 📝 Good to know
+
+- 🧩 The model writes code in the style of its training data, and it learned to combine steps from different topics in one
+  program. For a task far from anything it learned, it may write the closest program it knows.
+- ✅ A program can compile and still not be logically correct. To help with this, the app writes several programs, runs
+  them and compares what they print.
+- 🔍 Explanations and answers are worth a quick check, especially on less familiar topics. In *Explain code*, the app can
+  also run the code and show its real output.
+- 🤷 The model learned to say when a topic is outside its training, instead of guessing. It does not catch every case, so
+  the app also adds a note when a request looks unlike the training data.
+
+## 🪜 Which version to choose
+
+| Version | Folder | Best for |
+|---|---|---|
+| ⭐ Version 3 | `v3/` | Learning C with the model: it plans, writes, explains step by step and fixes C programs that do not build. The recommended version |
+| Version 2 | `v2/` | A closer look at how a transformer is trained and tested: training in two stages, and a test that runs the programs on requests kept out of training. About 2.5 hours on one free GPU |
+| Version 1 | the root folder | A quick first look at how a transformer works, trained in about 28 minutes |
+
+The files in the root folder are version 1, kept as the simplest starting point.
 
 ## 🖥️ Run the app
 
@@ -124,20 +163,33 @@ streamlit run app.py
 
 Open http://127.0.0.1:8502. Next time, activate `.venv` again and repeat only this step.
 
-The app has three modes:
+The app has four modes:
 
 | Mode | What it does |
 |---|---|
 | Write a program | Writes several programs for the caption, runs them, and shows one when most of them agree. A box passes typed input to programs that read it. |
 | Explain code | Explains pasted C code. An optional box also runs the code, to compare the explanation with what it really prints. |
+| Fix a build error | Fixes pasted C code that does not build, and shows which line changed. It checks that the fixed program builds, and an optional box also runs it. |
 | Ask a question | Answers a question about C. |
 
-The sidebar sets the temperature, the seed and how many programs to compare. Answers can also be rated; ratings
+The sidebar sets the temperature, the top-k, the seed and how many programs to compare. Answers can also be rated, and ratings
 are saved only on the local computer, in `feedback/ratings.jsonl`.
 
 🛡️ The app checks its own work: it compiles and runs each program in a temporary folder that is deleted afterwards. A
 built-in guard ends any run that goes past 5 seconds, 2 GB of memory or 64 KB of output, so the app keeps running
 smoothly even if a program gets stuck in an endless loop. Pasted code runs only when its run option is ticked.
+
+## 🔧 Setup tips
+
+| Situation | What to do |
+|---|---|
+| "Trained model not found" | Check that `weights/v3/` holds `c_caption_transformer.safetensors`, `config.json` and `tokenizer.json`. |
+| "gcc check: not available" | Install gcc (step 3), open a new terminal and start the app again. `gcc --version` should print a version. |
+| `hf` or `streamlit` is not recognized | Activate the environment again: `.venv\Scripts\activate`, or `source .venv/bin/activate`. |
+| PowerShell will not run the activate script | Run `Set-ExecutionPolicy -Scope Process RemoteSigned`, then activate again. |
+| Writing is slow | Lower *Programs to compare* in the sidebar, or use version 2, which is smaller: download `"v2/*"` in step 2 and leave out version 3. |
+| Port 8502 is already in use | `streamlit run app.py --server.port 8503` |
+| An NVIDIA GPU is not used | On Windows, pip installs the CPU build of PyTorch. Pick the CUDA build at [pytorch.org](https://pytorch.org/get-started/locally/). |
 
 ## ⌨️ Use the model from Python
 
@@ -148,7 +200,7 @@ from c_caption_model import CCaptionModel, find_compiler, run_program
 
 model = CCaptionModel("weights/v3/c_caption_transformer.safetensors", "cpu")     # or "cuda"
 
-program = model.write_program("Reverse a string in place.")
+program = model.write_program("Convert the times 12:00, 17:05 and 12:23 to 12-hour time with AM and PM.", seed=4)
 print(program)
 print(run_program(program, find_compiler()))          # (what it printed, exit code); needs gcc
 
@@ -165,7 +217,7 @@ Each notebook builds its data, trains the model, and then generates and tests pr
 
 | | Notebook | Where | Training time |
 |---|---|---|---|
-| Version 3 | `v3/c_caption_transformer_v3.ipynb` | Kaggle, two T4 GPUs | about 8 hours for one full run; 28 hours of training in all for the released weights |
+| Version 3 | `v3/c_caption_transformer_v3.ipynb` | Kaggle, two T4 GPUs | about 8 hours for one full run, and 32 hours of training in all for the released weights |
 | Version 2 | `v2/c_caption_transformer_v2.ipynb` | Google Colab, one T4 GPU | about 2.5 hours |
 | Version 1 | `c_caption_transformer.ipynb` | Google Colab, one T4 GPU | about 28 minutes |
 
@@ -207,7 +259,7 @@ The generators need only Python, and make exactly the same file every time:
 
 | Command | What it writes |
 |---|---|
-| `python v3/make_c_dataset.py` | `c_caption_dataset_v3.txt` (944 MB) and the test file `c_caption_heldout_v3.jsonl` |
+| `python v3/make_c_dataset.py` | `c_caption_dataset_v3.txt` (977 MB) and the test file `c_caption_heldout_v3.jsonl` |
 | `python v2/make_c_dataset.py` | `c_caption_dataset_v2.txt` (166 MB) and the test file `c_caption_heldout_v2.jsonl` |
 | `python make_c_dataset.py` | `c_caption_dataset.txt` (9 MB, already in this repository) |
 
@@ -227,48 +279,6 @@ python v3/train_tokenizer.py c_caption_dataset_v3.txt
 The datasets and test files can also be downloaded from
 [Hugging Face](https://huggingface.co/datasets/laurelthejas/c-caption-dataset).
 
-## 📊 Results
-
-Each program is compiled and run, and counts as right only if it prints exactly the right output. Every one of the 951
-test requests counts, including those that leave the values open.
-
-| Version 3 test | Result |
-|---|---|
-| Requests like the training data | 80% right on the first try (253 of 315), and 88% when it answers |
-| Requests kept out of training, earlier topics | 70% right on the first try (338 of 482), and 84% when it answers |
-| Of these, new combinations of steps from different topics | 76% right on the first try (61 of 80) |
-| Requests kept out of training, the 14 newest areas | 81% right on the first try (124 of 154), and 87% when it answers |
-| Questions kept out of training | 90% answered (549 of 613) |
-| Topics it was never trained on | 65 of 80 declined by the model itself |
-
-[VERSIONS.md](VERSIONS.md) has the full results of all three versions, side by side.
-
-On an 8-thread laptop CPU, version 3 took 5 to 7 seconds to write one program, about 7 seconds to write three at
-once, and about 1 second to answer a question.
-
-## 📝 Good to know
-
-- 🧩 The model writes code in the style of its training data, and it learned to combine steps from different topics in one
-  program. For a task far from anything it learned, it may write the closest program it knows.
-- ✅ A program can compile and still not be logically correct. To help with this, the app writes several programs, runs
-  them and compares what they print.
-- 🔍 Explanations and answers are worth a quick check, especially on less familiar topics. In *Explain code*, the app can
-  also run the code and show its real output.
-- 🤷 The model learned to say when a topic is outside its training, instead of guessing. It does not catch every case, so
-  the app also adds a note when a request looks unlike the training data.
-
-## 🔧 Setup tips
-
-| Situation | What to do |
-|---|---|
-| "Trained model not found" | Check that `weights/v3/` holds `c_caption_transformer.safetensors`, `config.json` and `tokenizer.json`. |
-| "gcc check: not available" | Install gcc (step 3), open a new terminal and start the app again. `gcc --version` should print a version. |
-| `hf` or `streamlit` is not recognized | Activate the environment again: `.venv\Scripts\activate`, or `source .venv/bin/activate`. |
-| PowerShell will not run the activate script | Run `Set-ExecutionPolicy -Scope Process RemoteSigned`, then activate again. |
-| Writing is slow | Lower *Programs to compare* in the sidebar, or use version 2, which is smaller: download `"v2/*"` in step 2 and leave out version 3. |
-| Port 8502 is already in use | `streamlit run app.py --server.port 8503` |
-| An NVIDIA GPU is not used | On Windows, pip installs the CPU build of PyTorch. Pick the CUDA build at [pytorch.org](https://pytorch.org/get-started/locally/). |
-
 ## 📁 Files
 
 ```text
@@ -276,6 +286,7 @@ c-caption-transformer/
 ├── README.md                            start here
 ├── DETAILS.md                           how everything works
 ├── VERSIONS.md                          versions compared, with results
+├── REFERENCES.md                        datasets, libraries and papers
 ├── LICENSE                              MIT
 │
 ├── app.py                               the Streamlit app
@@ -303,20 +314,21 @@ c-caption-transformer/
 
 ## ⚖️ License
 
-Released under the [MIT License](LICENSE). All code and datasets are original work of this project.
+Released under the [MIT License](LICENSE). All code and datasets are original work.
+Libraries by other authors and the papers behind the methods are acknowledged in [REFERENCES.md](REFERENCES.md).
 
 ## 🔗 Related projects
 
 - [🎨 Diffusion Models: Image Generation and Captioning](https://github.com/laurelthejas/diffusion-models-image-generation-and-captioning):
   fine-tunes Stable Diffusion for text-to-image and image-to-image, and trains a text-to-image diffusion model from
   scratch on Fashion-MNIST.
-- [🧩 Autoencoders: Feature Extraction, Colorization and Enhancement](https://github.com/laurelthejas/autoencoders-recognize-colorize-enhance):
-  three image autoencoders trained from scratch on CIFAR-10, which recognize objects and find similar images, add
-  color to grayscale images, and remove noise and blur.
+- [🧩 Autoencoders: Feature Extraction, Colorization, Enhancement and Background Removal](https://github.com/laurelthejas/autoencoders-recognize-colorize-enhance-segment):
+  four image autoencoders trained from scratch: three on CIFAR-10, which recognize objects and find similar images, add
+  color to grayscale images, and remove noise and blur, and a fourth that removes the background from images.
 - [🧭 Travel Guide Assistant: RAG vs GraphRAG vs Agentic RAG](https://github.com/laurelthejas/travel-guide-assistant):
-  answers questions about 10 city travel guides in three different ways, side by side, running locally on a laptop
-  CPU.
-- [🎙️ State Space Models for Speech: Keyword Spotting and Speech to Text](https://github.com/laurelthejas/state-space-models-speech-recognition):
-  S4D and Mamba-2-style state space models built and trained from scratch: a keyword spotter for 35 spoken commands,
-  and an open-vocabulary speech recognizer that transcribes English letter by letter, with a character-level language
-  model that corrects its spelling.
+  answers questions about 10 city travel guides with RAG, GraphRAG and Agentic RAG side by side, and offers them
+  through an MCP server and a browser agent, all running locally on a laptop CPU.
+- [🎙️ State Space Models for Speech Recognition](https://github.com/laurelthejas/state-space-models-speech-recognition):
+  S4D and Mamba-2-style state space models built and trained from scratch: a keyword spotter for spoken commands, and
+  an open-vocabulary speech recognizer that writes English in pieces of words, with a word list and a language model
+  that keep real words and likely sentences.

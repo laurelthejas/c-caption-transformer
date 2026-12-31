@@ -35,22 +35,33 @@ from c_caption_model import CCaptionModel
 
 def read_pairs(path):
     # (prompt, better answer, worse answer) for every rating that has both.
+    # A line that cannot be read is reported with its number and skipped.
     pairs = []
-    for line in open(path, encoding="utf-8"):
+    for number, line in enumerate(open(path, encoding="utf-8"), 1):
         if line.strip():
-            r = json.loads(line)
-            pairs += [(r["prompt"], good, bad) for good in r["chosen"] for bad in r["rejected"]]
+            try:
+                r = json.loads(line)
+                pairs += [(r["prompt"], good, bad) for good in r["chosen"] for bad in r["rejected"]]
+            except (ValueError, KeyError, TypeError) as e:
+                print(f"{path}, line {number}: skipped ({type(e).__name__}: {e})")
     return pairs
 
 
 def answer_log_prob(lm, prompt, answer):
     # How likely the model finds this answer after this prompt: the sum over its sub-words, and how many there are.
-    start = lm.encode(prompt)
+    # Like generation, only the last window of sub-words is read, so a long prompt loses its start, never the answer.
+    start, reply = lm.encode(prompt), lm.encode(answer)
     window = lm.model.pos_emb.num_embeddings
-    ids = torch.tensor([(start + lm.encode(answer))[:window + 1]], device=lm.device)
+    ids = torch.tensor([(start + reply)[-(window + 1):]], device=lm.device)
     logits, _ = lm.model(ids[:, :-1])
-    picked = F.log_softmax(logits[0].float(), dim=-1).gather(1, ids[0, 1:, None])[len(start) - 1:]
+    picked = F.log_softmax(logits[0].float(), dim=-1).gather(1, ids[0, 1:, None])[-len(reply):]
     return picked.sum(), len(picked)
+
+
+def fits(lm, prompt, good, bad):
+    # Both answers need at least one sub-word, and room for at least one sub-word of the prompt before them.
+    window = lm.model.pos_emb.num_embeddings
+    return all(0 < len(lm.encode(a)) < window for a in (good, bad)) and bool(lm.encode(prompt))
 
 
 def learn(lm, pairs, steps=120, rate=1e-5, beta=0.1, keep=1.0, margin=2.0, sure=0.03):
@@ -86,12 +97,18 @@ def learn(lm, pairs, steps=120, rate=1e-5, beta=0.1, keep=1.0, margin=2.0, sure=
     return lm
 
 
-def save(lm, source, folder):
+def save(lm, source, folder, pairs, steps):
+    # Always the safetensors file name the app looks for, with config.json saying which model was changed and how.
+    # The step, validation loss and familiarity limits in config.json stay those measured on the starting model.
     folder.mkdir(parents=True, exist_ok=True)
-    save_file({k: v.detach().cpu().contiguous().clone() for k, v in lm.model.state_dict().items()}, folder / source.name)
-    for name in ("config.json", "tokenizer.json"):
-        if (source.parent / name).exists():
-            shutil.copy(source.parent / name, folder / name)
+    save_file({k: v.detach().cpu().contiguous().clone() for k, v in lm.model.state_dict().items()},
+              folder / "c_caption_transformer.safetensors")
+    info = json.loads((source.parent / "config.json").read_text(encoding="utf-8"))
+    info["rated"] = {"from": source.name, "pairs": pairs, "most_steps": steps,
+                     "note": "changed by learn_from_ratings.py; the training numbers and limits are the starting model's"}
+    (folder / "config.json").write_text(json.dumps(info, indent=1), encoding="utf-8")
+    if (source.parent / "tokenizer.json").exists():
+        shutil.copy(source.parent / "tokenizer.json", folder / "tokenizer.json")
 
 
 if __name__ == "__main__":
@@ -102,10 +119,16 @@ if __name__ == "__main__":
     ap.add_argument("--steps", type=int, default=120, help="the most updates to make")
     ap.add_argument("--rate", type=float, default=1e-5, help="size of each update")
     args = ap.parse_args()
+    if args.weights.suffix != ".safetensors" or not (args.weights.parent / "config.json").exists():
+        raise SystemExit("--weights needs the downloaded .safetensors file, with its config.json in the same folder.")
+    model = CCaptionModel(str(args.weights), "cuda" if torch.cuda.is_available() else "cpu")
     pairs = read_pairs(args.ratings)
-    if not pairs:
-        raise SystemExit("No rating has both a better and a worse answer yet.")
-    print(f"{len(pairs)} pairs of a better and a worse answer")
-    model = learn(CCaptionModel(str(args.weights), "cuda" if torch.cuda.is_available() else "cpu"), pairs, args.steps, args.rate)
-    save(model, args.weights, args.out)
+    kept = [p for p in pairs if fits(model, *p)]
+    if len(kept) < len(pairs):
+        print(f"skipped {len(pairs) - len(kept)} pairs: an answer is empty or longer than the model can read at once")
+    if not kept:
+        raise SystemExit("No rating has both a better and a worse answer that the model can read yet.")
+    print(f"{len(kept)} pairs of a better and a worse answer")
+    model = learn(model, kept, args.steps, args.rate)
+    save(model, args.weights, args.out, len(kept), args.steps)
     print(f"saved to {args.out}")

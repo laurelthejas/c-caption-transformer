@@ -1,4 +1,4 @@
-"""Streamlit app for the C-Caption Transformer: write a program from a caption, explain code, or answer a question."""
+"""Streamlit app for the C-Caption Transformer: write a program from a caption, explain code, fix a build error, or answer a question."""
 import json
 import os
 import re
@@ -11,8 +11,9 @@ import torch
 
 from collections import Counter
 
-from c_caption_model import (END, CCaptionModel, as_completion, clean, find_compiler, is_refusal, output_matches, printed_steps,
-                              run_program, split_program, split_trace, tidy_question)
+from c_caption_model import (END, CCaptionModel, as_completion, changed_lines, clean, compiles, find_compiler, is_refusal,
+                              output_matches, printed_steps, run_program, split_program, split_trace, tidy_question,
+                              without_line_numbers)
 
 ROOT = Path(__file__).parent
 WEIGHTS = ROOT / "weights"
@@ -29,7 +30,7 @@ COMPILER = find_compiler()
 # Your ratings, one per line, kept on this computer. They are only saved here; the model does not change by itself.
 FEEDBACK_FILE = Path(os.environ.get("FEEDBACK_FILE", ROOT / "feedback" / "ratings.jsonl"))
 
-WRITE, EXPLAIN, ASK = "Write a program", "Explain code", "Ask a question"
+WRITE, EXPLAIN, FIX, ASK = "Write a program", "Explain code", "Fix a build error", "Ask a question"
 WRITE_OWN = "Write my own..."
 # The notebook's test captions: three like the training data, and six that are deliberately not in it.
 SEEN = ["Reverse a string in place.", "Write a program to add 2 numbers.",
@@ -50,6 +51,21 @@ int main(void) {
         }
     }
     printf("Count: %d\\n", matches);
+    return 0;
+}"""
+# A short program with one mistake: printf is misspelled on line 12. It is a test item, not in the training data.
+BROKEN_CODE = """#include <stdio.h>
+
+int main(void) {
+    int values[] = {38, -10, 58, 36, 29, 17};
+    int count = sizeof(values) / sizeof(values[0]);
+    printf("Values:");
+    for (int i = 0; i < count; i++) {
+        if (values[i] > 0) {
+            printf(" %d", values[i]);
+        }
+    }
+    prnitf("\\n");
     return 0;
 }"""
 
@@ -199,7 +215,7 @@ def rate_answer(kind, label, prompt, completion):
 
 
 settings = dict(temperature=temperature, top_k=top_k, seed=int(seed))
-mode = st.radio("What would you like to do?", [WRITE, EXPLAIN, ASK], horizontal=True)
+mode = st.radio("What would you like to do?", [WRITE, EXPLAIN, FIX, ASK], horizontal=True)
 st.divider()
 
 if mode == WRITE:
@@ -322,6 +338,72 @@ elif mode == EXPLAIN:
             shown_code = code.split("/* Explanation:")[0].split(END)[0].rstrip()   # what explain_code() sends
             before, mark, answer = result.partition("/* Explanation:")             # the trace, if any, is part of the prompt
             rate_answer("explain", "Explanation", shown_code + "\n" + before + mark, answer)
+
+elif mode == FIX:
+    code = st.text_area("C code that does not build", value=BROKEN_CODE, height=330,
+                        help="The model learned 15 kinds of mistakes: a missing semicolon, brace, parenthesis, #include "
+                             "or #, a misspelled function or variable name, a missing ; after a struct, a missing : after "
+                             "case or in ? :, . in place of ->, a missing struct keyword or parameter type, a ; at the end "
+                             "of a #define, and old calls such as clrscr(). The sample has one misspelled function name.")
+    unreadable(code)
+    # The fixed program is the pasted code written again, so running it means running the pasted code: off by default.
+    run_it = st.checkbox("Also run the fixed program", value=False, disabled=not RUNNER,
+                         help="Without this, the fixed program is only checked to build; nothing is run.")
+    if run_it:
+        st.caption("⚠️ Only for code you trust: it runs on this computer with your account's permissions.")
+    request = (code, run_it, str(settings))
+    if st.button("Fix code", type="primary", disabled=not code.strip() or not has_model):
+        before = compiles(code, RUNNER) if RUNNER else None            # the compiler is only used when the app is local
+        result = run(lambda on_text: model.fix_code(code, on_text=on_text, **settings))
+        fixed = result.partition("/* Fixed program: */")[2].split(END)[0].strip()
+        if not (RUNNER and fixed):
+            after = None
+        elif run_it:
+            after = run_program(fixed, RUNNER, "")
+        else:
+            after = "builds" if compiles(fixed, RUNNER)[0] else None
+        st.session_state["fix_result"] = (request, before, result, fixed, after)
+        st.rerun()
+    if st.session_state.get("fix_result", (None,))[0] == request:
+        _, before, result, fixed, after = st.session_state["fix_result"]
+        if before is not None:
+            st.subheader("Compiler")
+            if before[0]:
+                st.info("This code already builds. The model looks for a mistake anyway.")
+            else:
+                # Only the file name is kept from the compiler's message, not the temporary folder it was in.
+                st.code(re.sub(r"^.*?prog\.c:", "prog.c:", before[1]) or "(no message)", language="text")
+        st.subheader("What is wrong")
+        if fixed:
+            # The changed lines come from comparing the two programs, not from the model, whose line numbers can be off.
+            def where(what, first, last):
+                span = f"line {first}" if first == last else f"lines {first} to {last}"
+                return {"changed": f"Changed: {span}", "removed": f"Removed: {span}",
+                        "added": "Added: new lines at the top" if not first else f"Added: new lines after line {first}"}[what]
+            edits = changed_lines(code, fixed)
+            if not edits:
+                st.info("The fixed program is the same as the code.")
+            elif len(edits) <= 4:
+                st.info(" · ".join(where(*e) for e in edits))
+            else:
+                st.info(f"The fixed program differs from the code in {len(edits)} places.")
+        st.write(without_line_numbers(clean(result.partition("/* Error:")[2].partition("*/")[0])) or "(no explanation)")
+        st.subheader("Fixed program")
+        if fixed:
+            st.code(fixed, language="c")
+            if after is None and RUNNER:
+                st.warning("The fixed program did not build." if not run_it else
+                           "The fixed program did not build, or did not finish within 5 seconds.")
+            elif after == "builds":
+                st.success("The fixed program builds.")
+            elif after is not None:
+                st.success("The fixed program built and ran, and printed:")
+                st.code(after[0] + (f"\n(exit code {after[1]})" if after[1] else "") or "(no output)", language="text")
+            st.download_button("Download fixed.c", fixed + "\n", file_name="fixed.c", mime="text/x-c")
+        else:
+            st.info("The model did not write a fixed program.")
+        with st.expander("Everything the model wrote"):
+            st.code(result, language="c")
 
 else:
     question = choose("Question: choose a sample or write your own", QUESTIONS, "ask",
